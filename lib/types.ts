@@ -8,6 +8,30 @@ export type InterviewLevel = "mid" | "senior" | "staff";
 export type Difficulty = "Easy" | "Medium" | "Hard";
 export type SessionStatus = "active" | "completed";
 
+export type Language = "java" | "python" | "typescript" | "cpp";
+
+// Hello Interview's concurrency taxonomy: correctness = shared-state corruption
+// (check-then-act, read-modify-write), coordination = handoff/waiting between
+// threads (producer-consumer), scarcity = limited resources (pools, semaphores).
+export type ConcurrencyType = "correctness" | "coordination" | "scarcity";
+
+// A hidden scoping decision the interviewer reveals ONLY when the candidate asks.
+// designImpact tells the evaluator what a strong candidate does with the answer
+// (e.g. "standardized layouts → Screen demotes from class to string field").
+export interface Clarification {
+  question: string;
+  answer: string;
+  designImpact?: string;
+}
+
+// Bad/Good/Great ladder for the problem's crux decision. The evaluator scores
+// where the candidate landed AND whether they articulated the trade-off.
+export interface SolutionLadderStep {
+  level: "bad" | "good" | "great";
+  approach: string;
+  tradeoff: string;
+}
+
 export interface Problem {
   id: string;
   title: string;
@@ -18,6 +42,28 @@ export interface Problem {
   companies: string[];
   type: InterviewType;
   timeMinutes: number;
+
+  // --- Authoring v2 fields (all optional; problems without them behave as before) ---
+  // Design patterns the problem is built to exercise, e.g. ["Strategy", "Observer"].
+  patterns?: string[];
+  // Interface/skeleton pre-filled into the code editor, keyed by language.
+  starterCode?: Partial<Record<Language, string>>;
+  // What a strong candidate does — entities, crux decisions, trade-offs.
+  // Fed to the EVALUATOR only, never to the live interviewer or candidate.
+  referenceNotes?: string;
+  // Interviewer escalation ladder, easiest rung first. Depth walked is level-calibrated.
+  followUps?: string[];
+  // Explicit functional requirements the interviewer holds the candidate to.
+  requirements?: string[];
+  // Hidden scoping Q&A — see Clarification.
+  clarifications?: Clarification[];
+  // Present iff the problem has a concurrency dimension the interviewer must probe.
+  concurrencyTypes?: ConcurrencyType[];
+  // Bad/Good/Great ladder for the crux decision — evaluator + reference reveal.
+  solutionLadder?: SolutionLadderStep[];
+  // Worked trace of the reference solution through a concrete scenario
+  // (including the race case when concurrencyTypes is set). Evaluator-only.
+  verificationTrace?: string;
 }
 
 export interface InterviewSession {

@@ -3,7 +3,7 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { CodeState } from "@/lib/types";
+import type { CodeState, Language } from "@/lib/types";
 
 const LANGUAGES = [
   { id: "java", label: "Java" },
@@ -12,7 +12,7 @@ const LANGUAGES = [
   { id: "cpp", label: "C++" },
 ];
 
-const STARTERS: Record<string, string> = {
+const GENERIC_STARTERS: Record<string, string> = {
   java: "// Design your classes and interfaces here.\n\n",
   typescript: "// Design your classes and interfaces here.\n\n",
   python: "# Design your classes here.\n\n",
@@ -24,9 +24,12 @@ const SAVE_DEBOUNCE_MS = 2000;
 interface CodeEditorPanelProps {
   sessionId: string;
   initialCodeState: CodeState | null;
+  // Per-problem interface skeletons (Problem.starterCode). Falls back to the
+  // generic one-line starter for languages the problem doesn't provide.
+  starterCode?: Partial<Record<Language, string>>;
 }
 
-export function CodeEditorPanel({ sessionId, initialCodeState }: CodeEditorPanelProps) {
+export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: CodeEditorPanelProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const viewRef = useRef<any>(null);
@@ -44,6 +47,24 @@ export function CodeEditorPanel({ sessionId, initialCodeState }: CodeEditorPanel
   // re-creating the editor.
   const languageRef = useRef(language);
   languageRef.current = language;
+
+  const starterFor = useCallback(
+    (lang: string) => starterCode?.[lang as Language] ?? GENERIC_STARTERS[lang] ?? "",
+    [starterCode]
+  );
+
+  // "Pristine" = the buffer still holds an untouched starter (any language's) or is
+  // empty. Only then may a language switch replace the document — user-written code
+  // is never discarded.
+  const isPristine = useCallback(
+    (doc: string) => {
+      if (doc.trim() === "") return true;
+      return LANGUAGES.some(
+        (l) => doc === starterFor(l.id) || doc === GENERIC_STARTERS[l.id]
+      );
+    },
+    [starterFor]
+  );
 
   const save = useCallback(
     (code: string, lang: string) => {
@@ -104,7 +125,7 @@ export function CodeEditorPanel({ sessionId, initialCodeState }: CodeEditorPanel
       // OS-light user wrongly got a light editor inside the dark app.)
       const isDark = !document.documentElement.classList.contains("light");
 
-      const initialDoc = initialCodeState?.code ?? STARTERS[languageRef.current] ?? "";
+      const initialDoc = initialCodeState?.code ?? starterFor(languageRef.current);
 
       const extensions = [
         basic.basicSetup,
@@ -146,7 +167,16 @@ export function CodeEditorPanel({ sessionId, initialCodeState }: CodeEditorPanel
     const compartment = langCompartmentRef.current;
     if (view && compartment) {
       view.dispatch({ effects: compartment.reconfigure(langExtension(lang)) });
-      save(view.state.doc.toString(), lang);
+      // Swap in the new language's skeleton only while the buffer is pristine;
+      // once the candidate has typed anything, switching only changes highlighting.
+      const doc = view.state.doc.toString();
+      if (isPristine(doc)) {
+        const next = starterFor(lang);
+        view.dispatch({ changes: { from: 0, to: doc.length, insert: next } });
+        save(next, lang);
+      } else {
+        save(doc, lang);
+      }
     }
   }
 

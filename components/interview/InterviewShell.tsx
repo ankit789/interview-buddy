@@ -194,6 +194,7 @@ export function InterviewShell({
                 <CodeEditorPanel
                   sessionId={session.id}
                   initialCodeState={session.code_state}
+                  starterCode={problem.starterCode}
                 />
               )}
             </div>

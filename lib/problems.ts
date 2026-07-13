@@ -42,6 +42,16 @@ export function filterProblems({
   });
 }
 
+export function getProblemsByPattern(pattern: string): Problem[] {
+  return problems.filter((p) => p.patterns?.includes(pattern));
+}
+
+export function getAllPatterns(): string[] {
+  const set = new Set<string>();
+  problems.forEach((p) => p.patterns?.forEach((pat) => set.add(pat)));
+  return Array.from(set).sort();
+}
+
 export function getAllCompanies(): string[] {
   const set = new Set<string>();
   problems.forEach((p) => p.companies.forEach((c) => set.add(c)));

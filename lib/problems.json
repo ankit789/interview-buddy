@@ -737,6 +737,192 @@
     "statement": "Design the low-level model for a social network.\n\nHandle user profiles, friend requests/connections, post creation, feed generation (simple, non-ML), and notifications.\n\nFocus on the graph model for connections, feed aggregation approach, and notification dispatch."
   },
   {
+    "id": "splitwise",
+    "title": "Splitwise (Expense Sharing)",
+    "description": "Design an expense-sharing system: groups, flexible split strategies, pairwise balances, and settle-up.",
+    "category": "Commerce & Payments",
+    "difficulty": "Medium",
+    "companies": [
+      "Flipkart",
+      "Uber",
+      "Cred",
+      "PhonePe"
+    ],
+    "type": "lld",
+    "timeMinutes": 45,
+    "statement": "Design an expense-sharing system like Splitwise.\n\nPeople pay for shared expenses (dinner, rent, a trip) and the system keeps track of who owes whom. Users should be able to add expenses, see their balances, and settle up.\n\nWe'll add requirements as we go.",
+    "patterns": [
+      "Strategy",
+      "Factory"
+    ],
+    "requirements": [
+      "Users can add an expense: who paid, the total amount, and who participated",
+      "An expense can be split equally, by exact amounts, or by percentages",
+      "Exact splits must sum to the total; percent splits must sum to 100 — invalid splits are rejected with no state change",
+      "Any user can query their net balance and the pairwise breakdown (who owes whom, how much)",
+      "Users can record a settle-up payment that reduces the debt between two users",
+      "Amounts are in a single currency; paise/cent rounding must not create or destroy money"
+    ],
+    "clarifications": [
+      {
+        "question": "Do we need multiple currencies?",
+        "answer": "No — single currency. Assume INR.",
+        "designImpact": "Money stays a scalar (in paise); no exchange-rate entity or conversion layer."
+      },
+      {
+        "question": "Are groups in scope, or just expenses between people?",
+        "answer": "Track balances pairwise between users. Groups are just a label on an expense — no group-level balances needed.",
+        "designImpact": "Group demotes from an entity with state to an optional string tag on Expense; the balance sheet is a flat pairwise map."
+      },
+      {
+        "question": "For equal splits that don't divide evenly (100/3), what happens to the remainder?",
+        "answer": "No money can be created or lost. Assign the leftover paise deterministically — e.g. to the first participants.",
+        "designImpact": "Split strategies must work in integer paise and distribute remainders; a strong candidate raises rounding before the interviewer does."
+      },
+      {
+        "question": "Do we need to support editing or deleting an expense?",
+        "answer": "Not in the core. It may come up as a follow-up.",
+        "designImpact": "Storing expenses as an immutable log (not just net balances) keeps the door open — the follow-up rewards candidates who kept the log."
+      },
+      {
+        "question": "Should 'simplify debts' (minimize number of payments) be part of the design?",
+        "answer": "Not initially — settle-up between two users is enough. Simplification may come up as a follow-up.",
+        "designImpact": "Balance representation should make the simplification algorithm possible later (net per-user totals derivable from the pairwise map)."
+      },
+      {
+        "question": "Is this single-threaded?",
+        "answer": "Yes, assume a single-threaded core for now.",
+        "designImpact": "No locking needed initially; thread-safety appears on the follow-up ladder."
+      }
+    ],
+    "followUps": [
+      "Add a new split type — 'by shares' (2:1:1) — without touching existing split logic. What changes?",
+      "Now implement simplify debts: minimize the number of payments needed to settle everyone. What's your algorithm and its complexity?",
+      "Support editing a past expense. What does that do to balances, and what does it cost with your current representation?",
+      "Two requests add expenses involving the same pair of users at the same time. Make the balance sheet thread-safe and justify your lock granularity.",
+      "Add recurring expenses (rent on the 1st of every month). Where does scheduling live so the core stays untouched?"
+    ],
+    "referenceNotes": "ENTITIES: User (id, name — near-value object); Expense (immutable record: payer, total paise, participants, Split result, optional group tag); SplitStrategy (interface: validate(input) + compute(total, participants) -> Map<userId, paise>) with EqualSplit / ExactSplit / PercentSplit implementations; BalanceSheet (owns pairwise balances); ExpenseManager (orchestrator: validates via strategy, appends to expense log, applies deltas to BalanceSheet). Group is a string tag, NOT a class — it has no state or rules of its own (candidates who build a Group class with member management are over-modeling the stated scope).\n\nCRUX 1 — balance representation: a single map keyed by ordered user pair (a<b) with a signed amount ('positive means b owes a') stores each relationship exactly once, makes netting automatic (B owes A 100, then A owes B 40 → one entry: 60), and settle-up is just an inverse delta. Two one-directional maps (owes[A][B] and owes[B][A] both positive) is the common weaker choice — it needs constant cross-cleanup and invites inconsistency.\n\nCRUX 2 — split computation must be integer paise. compute() distributes floor(total/n) then assigns the remainder paise one each to the first (total mod n) participants. Sum of splits == total is an invariant worth asserting. Floating-point rupee arithmetic is a real error: a 100.0/3 three-way split loses a paisa.\n\nSTRATEGY VALIDATION lives in the strategy (ExactSplit checks sum==total; PercentSplit checks sum==100), not in ExpenseManager — 'keep rules with the entity that owns the data'. Adding a SharesSplit is a new class, zero edits elsewhere (open-closed in action, worth naming).\n\nSIMPLIFY DEBTS (follow-up): compute net position per user from the pairwise map, then greedily match max creditor with max debtor (two heaps); O(u log u) and at most u-1 payments. Optimal minimum-transaction is NP-hard (subset-sum) — a candidate who knows greedy is 'good enough but not provably minimal' shows real depth.\n\nTHREAD-SAFETY follow-up: coarse lock on BalanceSheet is correct and defensible given short critical sections; per-pair striped locks are the 'great' answer BUT multi-participant expenses touch many pairs → must acquire in canonical key order to avoid deadlock. A candidate who mentions lock ordering has genuinely thought about it.\n\nEXPENSE EDIT (follow-up): with an immutable expense log, edit = reverse old deltas + apply new deltas (or rebuild from log); with balances-only storage, editing is impossible without the log — rewards the candidate who kept expenses around.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "One ExpenseManager class with if/else per split type inline, balances recomputed by replaying all expenses on every read, amounts as floating-point rupees.",
+        "tradeoff": "Adding a split type edits core logic (open-closed violation); reads are O(all expenses ever); floats create/lose paise on uneven splits."
+      },
+      {
+        "level": "good",
+        "approach": "SplitStrategy interface (Equal/Exact/Percent), immutable Expense log, BalanceSheet with incrementally-updated pairwise map keyed on ordered user pair with signed amounts, integer paise.",
+        "tradeoff": "Two sources of truth (log + derived balances) must stay consistent — apply deltas atomically with the log append; slightly more state to reason about, O(1) reads in exchange."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: remainder-paise distribution rule stated explicitly with a sum==total invariant; settle-up as inverse delta through the same apply path; simplify-debts via net positions + greedy two-heap matching with the NP-hardness caveat.",
+        "tradeoff": "Greedy simplification minimizes payments to at most n-1 but is not provably minimal; deterministic remainder assignment is 'unfair' to early participants by a paisa — both are conscious, stated trade-offs."
+      }
+    ],
+    "verificationTrace": "Setup: users A, B, C. All amounts in paise.\n1. addExpense(payer=A, total=30000, participants=[A,B,C], EqualSplit) → splits {A:10000, B:10000, C:10000}; deltas: pair(A,B) B-owes-A +10000, pair(A,C) C-owes-A +10000. A's own share creates no debt.\n2. Balances: B→A 100.00, C→A 100.00. A net +200.00, B net -100.00, C net -100.00. Sum of nets == 0 (invariant).\n3. addExpense(payer=B, total=10000, participants=[A,B], ExactSplit{A:6000, B:4000}) → pair(A,B) delta A-owes-B 6000 → nets against existing: B owed A 10000, now 4000.\n4. addExpense with ExactSplit{A:5000, B:4000} on total 10000 → validation fails (sum 9000 != 10000), exception, NO state change — balances still B→A 40.00.\n5. Rounding: addExpense(payer=C, total=10000, participants=[A,B,C], EqualSplit) → floor gives 3333 each, remainder 1 paisa → first participant A gets 3334. Sum == 10000 exactly.\n6. settleUp(B pays A 4000) → pair(A,B) becomes 0; B's remaining debt only via the step-5 expense (B owes C 3333).\nConcurrent-case (follow-up): two threads addExpense touching pair(A,B) simultaneously — without a lock, both read balance 0, both write their own delta, one update lost; with the BalanceSheet lock (or per-pair locks acquired in canonical order), final balance is the sum of both deltas.",
+    "starterCode": {
+      "java": "import java.util.*;\n\n/** All amounts are integer paise. Do not use double for money. */\ninterface SplitStrategy {\n    /** @throws IllegalArgumentException if the split input is invalid for this strategy */\n    Map<String, Long> computeShares(long totalPaise, List<String> participantIds);\n}\n\nclass Expense {\n    // TODO: payer, total, participants, computed shares, optional group tag\n}\n\ninterface BalanceSheet {\n    /** Signed pairwise balance: positive => userB owes userA. */\n    long getBalance(String userA, String userB);\n\n    Map<String, Long> getNetBalances();\n}\n\ninterface ExpenseService {\n    Expense addExpense(String payerId, long totalPaise, List<String> participantIds, SplitStrategy strategy);\n\n    void settleUp(String fromUserId, String toUserId, long amountPaise);\n}\n\npublic class Main {\n    public static void main(String[] args) {\n        // Smoke: A pays 300.00 split equally among A, B, C -> B and C each owe A 100.00\n    }\n}\n",
+      "python": "\"\"\"All amounts are integer paise. Do not use float for money.\"\"\"\nfrom abc import ABC, abstractmethod\n\n\nclass SplitStrategy(ABC):\n    @abstractmethod\n    def compute_shares(self, total_paise: int, participant_ids: list[str]) -> dict[str, int]:\n        \"\"\"Raises ValueError if the split input is invalid for this strategy.\"\"\"\n\n\nclass Expense:\n    # TODO: payer, total, participants, computed shares, optional group tag\n    pass\n\n\nclass BalanceSheet(ABC):\n    @abstractmethod\n    def get_balance(self, user_a: str, user_b: str) -> int:\n        \"\"\"Signed pairwise balance: positive => user_b owes user_a.\"\"\"\n\n    @abstractmethod\n    def get_net_balances(self) -> dict[str, int]: ...\n\n\nclass ExpenseService(ABC):\n    @abstractmethod\n    def add_expense(self, payer_id: str, total_paise: int, participant_ids: list[str], strategy: SplitStrategy) -> Expense: ...\n\n    @abstractmethod\n    def settle_up(self, from_user_id: str, to_user_id: str, amount_paise: int) -> None: ...\n\n\nif __name__ == \"__main__\":\n    # Smoke: A pays 300.00 split equally among A, B, C -> B and C each owe A 100.00\n    pass\n"
+    }
+  },
+  {
+    "id": "notification-service-lld",
+    "title": "Notification Service (LLD)",
+    "description": "Design a notification service with pluggable channels, user preferences, retries, and per-user rate caps.",
+    "category": "Foundations",
+    "difficulty": "Medium",
+    "companies": [
+      "Amazon",
+      "Atlassian",
+      "Swiggy",
+      "Razorpay"
+    ],
+    "type": "lld",
+    "timeMinutes": 45,
+    "statement": "Design a notification service.\n\nOther services in the company call it to notify users — order updates, payment alerts, marketing pushes. It should deliver notifications to users over channels like email, SMS, and push.\n\nWe'll add requirements as we go.",
+    "patterns": [
+      "Strategy",
+      "Factory",
+      "Decorator",
+      "Observer"
+    ],
+    "requirements": [
+      "Clients send a notification to a user with a type (transactional or marketing) and content",
+      "Delivery channels: email, SMS, push — adding a new channel must not modify existing dispatch logic",
+      "Users have per-channel preferences and can opt out of marketing (transactional notifications ignore opt-outs)",
+      "A channel send can fail; failed sends are retried up to 3 times with exponential backoff, then dead-lettered",
+      "Per-user rate cap: at most N marketing notifications per hour per user; excess is rejected (not queued)",
+      "Delivery is at-least-once; the system must remain correct if the same notification is dispatched twice"
+    ],
+    "clarifications": [
+      {
+        "question": "Do we build the actual email/SMS delivery, or integrate providers?",
+        "answer": "Assume a provider client per channel that exposes send() and can throw/fail. You design everything around it.",
+        "designImpact": "Channels become thin adapter classes over injected provider clients — the interesting design is dispatch, retry, and policy, not SMTP."
+      },
+      {
+        "question": "Is this multi-tenant (multiple client apps with isolation), or one tenant?",
+        "answer": "Single tenant. Multiple internal callers, but no per-tenant isolation or quotas.",
+        "designImpact": "No Tenant entity; caller identity is at most a field on the notification for auditing."
+      },
+      {
+        "question": "Are scheduled/digest notifications in scope?",
+        "answer": "No — fire when asked. Scheduling may come up as a follow-up.",
+        "designImpact": "No scheduler/cron entity; a clean dispatch pipeline makes the scheduling follow-up a pure addition."
+      },
+      {
+        "question": "What are the delivery guarantees?",
+        "answer": "At-least-once. Duplicate sends are acceptable; lost notifications are not.",
+        "designImpact": "Retry must re-enqueue rather than drop on ambiguous failure; a strong candidate mentions idempotency keys so providers/consumers can dedupe."
+      },
+      {
+        "question": "Does the rate cap apply to all notifications?",
+        "answer": "Marketing only. Transactional (OTP, payment alerts) must never be blocked by the cap.",
+        "designImpact": "The rate limiter is a policy applied conditionally by type — a pipeline/decorator step, not a hard-coded check inside every channel."
+      },
+      {
+        "question": "Single-threaded or concurrent dispatch?",
+        "answer": "Start single-threaded. Concurrency is a natural extension.",
+        "designImpact": "The rate counter and retry queue become the shared-state hotspots when the concurrency follow-up lands."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness",
+      "coordination"
+    ],
+    "followUps": [
+      "Add a WhatsApp channel. Walk me through every file/class you touch — it should be additive only.",
+      "Marketing sends now come in bursts of thousands. Decouple accept from deliver: what sits between, and what does the consumer loop look like?",
+      "Make dispatch multithreaded with a worker pool. The rate-cap counter is now shared state — make it correct and tell me the cost.",
+      "A user must receive their notifications in order (OTP before its reminder), but throughput must stay parallel across users. How?",
+      "Retries currently block a worker while backing off. Redesign so a backing-off notification never occupies a worker thread."
+    ],
+    "referenceNotes": "ENTITIES: Notification (immutable value: id, userId, type transactional|marketing, content, createdAt); NotificationChannel (strategy interface: canDeliver(user), send(notification, user) — implementations EmailChannel/SmsChannel/PushChannel wrap injected provider clients); ChannelRegistry (factory/registry mapping channel id → instance; new channel = register, zero dispatcher edits); UserPreferences (per-user: enabled channels, marketing opt-out — owns the 'may I contact this user on this channel' rule); RateLimiter (per-user sliding window or token bucket for marketing); RetryPolicy/RetryQueue (attempt count, next-attempt time, dead-letter after 3); NotificationDispatcher (orchestrator: policy pipeline → fan out to channels).\n\nCRUX — the dispatch pipeline: rate-cap check and preference filtering are POLICIES, not channel logic. The clean shape is a pipeline the dispatcher runs before fan-out (preference filter → rate cap for marketing → enqueue per channel), or equivalently decorators around a core sender. Candidates who bury 'if marketing then check cap' inside each channel implementation fail the new-channel follow-up: adding WhatsApp would mean re-implementing policy.\n\nRATE LIMITER: fixed window (counter + window start) is acceptable and simple; sliding window (deque of timestamps, evict > 1h) avoids the 2x boundary burst — naming that boundary weakness IS the senior signal. Cap applies per user per hour to marketing only; transactional bypasses it entirely.\n\nRETRY: each failed send re-enqueues with attempts+1 and nextAttemptAt = now + base * 2^attempts; after 3 failures → dead-letter store (for ops inspection, not silent drop). At-least-once means ambiguous failures (timeout after possible delivery) re-send — notifications carry an idempotency id so downstream can dedupe.\n\nTHREAD-SAFETY (follow-up, correctness+coordination): the marketing rate counter is a read-modify-write race under a worker pool — fix with a per-user lock or an atomic counter per (user, window) map entry (computeIfAbsent + AtomicInteger); a global lock serializes all users and is the 'works but wrong granularity' answer. Producer-consumer decoupling: accept() appends to a bounded blocking queue, workers take() — bounded so a burst applies backpressure rather than exhausting memory. Per-user ORDERING with parallelism: hash userId → one of N single-consumer queues (the mini-Kafka-partition idea). Non-blocking backoff: a delay queue / min-heap on nextAttemptAt polled by workers, so a backing-off notification occupies a heap entry, not a thread.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "NotificationService.send() with if/else on channel type inline, provider calls and policy checks (opt-out, rate cap) hard-coded in each branch, failures logged and dropped.",
+        "tradeoff": "Every new channel or policy edits the same method (open-closed violation); dropped failures silently violate at-least-once; untestable without live providers."
+      },
+      {
+        "level": "good",
+        "approach": "NotificationChannel strategy interface + registry, UserPreferences consulted by the dispatcher, per-user fixed-window rate cap for marketing, retry queue with exponential backoff and a dead-letter store.",
+        "tradeoff": "Fixed window admits up to 2x the cap across a window boundary; synchronous fan-out means one slow provider stalls the caller — acceptable at low volume, and both weaknesses should be stated, not discovered."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: policy steps composed as a pipeline/decorators ahead of fan-out, bounded blocking queue decoupling accept from deliver, sliding-window limiter, idempotency ids for at-least-once dedupe, and (under the concurrency follow-up) per-user atomic counters plus userId-hashed queues for ordered-per-user parallel delivery.",
+        "tradeoff": "More moving state (queues, windows, heaps) to keep consistent; bounded queue must choose block-vs-reject on overflow; per-user ordering caps parallelism at the number of partitions — each named as a conscious choice."
+      }
+    ],
+    "verificationTrace": "Setup: user U prefers email+push, opted OUT of marketing on push; marketing cap = 2/hour. Channels wrap fake providers.\n1. send(U, transactional, \"OTP 123\") → preference filter: email ✓, push ✓ (transactional ignores marketing opt-out) → rate cap skipped (transactional) → email.send ✓, push.send ✓.\n2. send(U, marketing, \"Sale!\") → preference filter: email ✓, push ✗ (opt-out) → rate cap: count 0→1, allowed → email.send FAILS (provider throws) → re-enqueued attempts=1, nextAttemptAt=now+1s → retry succeeds. Exactly one eventual delivery, on email only.\n3. send(U, marketing, ...) → cap 1→2, allowed. 4. send(U, marketing, ...) → cap at 2 → REJECTED immediately (not queued). Transactional send in the same minute still delivers — cap never touches it.\n5. Email provider fails 3 retries (1s, 2s, 4s) → notification moved to dead-letter store with attempt history; nothing silently dropped.\nConcurrent case (follow-up): two workers process marketing sends for U with cap=2 and count=1 — both read 1, both write 2, both deliver → cap breached (3 delivered). With per-user atomic increment-and-check, one worker gets 2 (allowed), the other gets 3 (rejected). Ordering case: OTP and its reminder for U hash to the same partition queue → delivered in order even with N workers.",
+    "starterCode": {
+      "java": "import java.util.*;\n\nenum NotificationType { TRANSACTIONAL, MARKETING }\n\n/** Immutable. The id doubles as an idempotency key for at-least-once delivery. */\nrecord Notification(String id, String userId, NotificationType type, String content) {}\n\n/** One delivery channel (email, SMS, push, ...). Implementations wrap a provider client. */\ninterface NotificationChannel {\n    String channelId();\n\n    /** @throws DeliveryException on provider failure (triggers retry) */\n    void send(Notification notification) throws DeliveryException;\n}\n\nclass DeliveryException extends Exception {\n    public DeliveryException(String message) { super(message); }\n}\n\ninterface UserPreferences {\n    /** May this user be contacted on this channel for this notification type? */\n    boolean allows(String userId, String channelId, NotificationType type);\n}\n\ninterface NotificationDispatcher {\n    /** Fan out to the user's allowed channels, applying rate caps and retries. */\n    void dispatch(Notification notification);\n}\n\npublic class Main {\n    public static void main(String[] args) {\n        // Smoke: transactional notification to a user with email enabled -> email sent once\n    }\n}\n",
+      "python": "\"\"\"Notification service skeleton.\"\"\"\nfrom abc import ABC, abstractmethod\nfrom dataclasses import dataclass\nfrom enum import Enum\n\n\nclass NotificationType(Enum):\n    TRANSACTIONAL = \"transactional\"\n    MARKETING = \"marketing\"\n\n\n@dataclass(frozen=True)\nclass Notification:\n    \"\"\"Immutable. The id doubles as an idempotency key for at-least-once delivery.\"\"\"\n    id: str\n    user_id: str\n    type: NotificationType\n    content: str\n\n\nclass DeliveryError(Exception):\n    \"\"\"Provider failure — triggers retry.\"\"\"\n\n\nclass NotificationChannel(ABC):\n    \"\"\"One delivery channel (email, SMS, push, ...). Implementations wrap a provider client.\"\"\"\n\n    @property\n    @abstractmethod\n    def channel_id(self) -> str: ...\n\n    @abstractmethod\n    def send(self, notification: Notification) -> None:\n        \"\"\"Raises DeliveryError on provider failure.\"\"\"\n\n\nclass UserPreferences(ABC):\n    @abstractmethod\n    def allows(self, user_id: str, channel_id: str, type: NotificationType) -> bool:\n        \"\"\"May this user be contacted on this channel for this notification type?\"\"\"\n\n\nclass NotificationDispatcher(ABC):\n    @abstractmethod\n    def dispatch(self, notification: Notification) -> None:\n        \"\"\"Fan out to the user's allowed channels, applying rate caps and retries.\"\"\"\n\n\nif __name__ == \"__main__\":\n    # Smoke: transactional notification to a user with email enabled -> email sent once\n    pass\n"
+    }
+  },
+  {
     "id": "leadership-conflict",
     "title": "Handling Team Conflict",
     "description": "Describe a time you navigated a significant disagreement within your team.",

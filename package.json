@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "sim": "tsx sim/run.ts"
+    "sim": "tsx sim/run.ts",
+    "validate:problems": "tsx scripts/validate-problems.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.105.0",
