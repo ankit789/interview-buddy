@@ -1007,6 +1007,1048 @@
     }
   },
   {
+    "id": "rate-limiter-lld",
+    "title": "Thread-Safe Rate Limiter",
+    "description": "Implement an in-process rate limiter (token bucket or sliding window) that stays correct under concurrent requests from many clients.",
+    "category": "Concurrency",
+    "difficulty": "Medium",
+    "companies": [
+      "Uber",
+      "Atlassian",
+      "Databricks",
+      "Stripe",
+      "Rippling"
+    ],
+    "type": "lld",
+    "timeMinutes": 40,
+    "statement": "Design a rate limiter.\n\nA service wants to cap how many requests each client can make. Your component decides, per incoming request, whether to allow or reject it.\n\nWe'll pin down the algorithm, limits, and concurrency expectations as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Strategy",
+      "Monitor"
+    ],
+    "requirements": [
+      "allow(clientId) returns true/false immediately (never blocks the request thread)",
+      "Each client is limited independently — e.g. N requests per second with some burst tolerance",
+      "Choose and justify an algorithm (token bucket / sliding window log / sliding counter); fixed-window boundary bursts of 2x the limit are NOT acceptable",
+      "Correct under many threads calling allow() for the same client simultaneously — never admit more than the limit",
+      "Memory stays bounded when clients come and go (idle client state is evictable)"
+    ],
+    "clarifications": [
+      {
+        "question": "Is this distributed across servers, or in-process?",
+        "answer": "Single process, in-memory. How it would change when distributed is a discussion follow-up, not code.",
+        "designImpact": "No Redis/network — the interesting problems become lock granularity and time handling, not remote atomicity."
+      },
+      {
+        "question": "Should bursts be allowed?",
+        "answer": "A client that was idle may burst up to a small multiple of its per-second rate. That's a hint toward which algorithm fits.",
+        "designImpact": "Token bucket handles this naturally (bucket capacity = burst); a strict sliding window does not — picking the algorithm FROM the requirement is the signal."
+      },
+      {
+        "question": "Which clock should I use?",
+        "answer": "One that can't go backwards. Wall-clock time can jump on NTP sync.",
+        "designImpact": "System.nanoTime() / time.monotonic() — a candidate who reaches for currentTimeMillis unprompted should be probed on clock skew."
+      },
+      {
+        "question": "What precision matters — is admitting one extra request under a race a bug?",
+        "answer": "Yes. Exceeding the configured limit under concurrency is the primary failure mode this design must prevent.",
+        "designImpact": "The refill-check-decrement sequence must be atomic per client: a lock per bucket or a CAS loop, not a global if-then."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness"
+    ],
+    "followUps": [
+      "Your buckets refill lazily on each allow() call. What breaks if you instead refill from a background timer thread, and which is better here?",
+      "Walk me through why a fixed 1-second window admits up to 2x the limit across a boundary — exact timeline.",
+      "One global lock for the whole limiter vs a lock per client bucket: quantify what changes under 100k clients.",
+      "The sliding-window-log variant stores one timestamp per request. What's the memory cost at 10k req/s, and what's the standard approximation that fixes it?",
+      "Now it must limit across 5 servers. What state moves where, and what new race appears that your in-process lock can't fix?"
+    ],
+    "referenceNotes": "ENTITIES: RateLimiter (interface: allow(clientId) -> bool), TokenBucket (per-client state: tokens as double, lastRefillNanos, capacity, refillRatePerSec), and a concurrent registry Map<clientId, TokenBucket> (computeIfAbsent / dict.setdefault under a lock). The algorithm choice IS the design interview: token bucket wins here because the burst requirement maps directly to bucket capacity; sliding window log gives exact limiting but O(rate) memory per client; fixed window fails the stated 2x-boundary requirement.\n\nCRUX — atomic read-modify-write per client: allow() computes elapsed = now - lastRefill, adds elapsed * rate tokens (capped at capacity), then decrements if >= 1. All of that must be atomic per bucket: synchronized on the bucket object (fine — critical section is nanoseconds) or a CAS loop over an immutable/packed state. Two threads racing an unsynchronized bucket both read tokens=1 and both admit — the exact check-then-act the hidden stress test fires.\n\nGRANULARITY: per-bucket locks mean contention only within one hot client; a global lock serializes every client (wrong granularity, works but scores lower). Registry creation race: two threads creating the bucket for a new client must converge on ONE bucket (computeIfAbsent, not get+put).\n\nLAZY vs TIMER REFILL: lazy refill on the request path is self-tuning and thread-cheap; a background timer wakes for every client at every tick (wasted work for idle clients) and introduces ANOTHER writer to synchronize with. Lazy wins in-process; know why.\n\nEVICTION: idle buckets leak — track lastAccess and sweep opportunistically (size-triggered) or LRU-cap the registry. Thread-safety of the sweep vs concurrent allow() is worth one sentence: evict-then-recreate is safe because a recreated bucket just starts full.\n\nDISTRIBUTED FOLLOW-UP: state moves to shared storage (Redis); the new race is between processes — local locks are useless; atomicity comes from Lua/CAS at the store. Losing precision to batching (local quota leases) is the scalable answer.\n\nJUDGE CAVEAT (Python only): the GIL masks the bucket read-modify-write race, so Python judge passes don't prove lock discipline — weigh the verbal reasoning and the code's use of locks.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Fixed 1-second window with a per-client counter reset by wall-clock second, checked and incremented without synchronization.",
+        "tradeoff": "Admits 2x the limit across window boundaries (explicitly ruled out), loses counts under races, and breaks when wall clock jumps backwards."
+      },
+      {
+        "level": "good",
+        "approach": "Token bucket per client with lazy refill on allow(), monotonic clock, synchronized per-bucket critical section, computeIfAbsent registry.",
+        "tradeoff": "Per-bucket locking is simple and contention is limited to hot clients; refill math with doubles needs care (cap at capacity) and idle buckets still accumulate until evicted."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: CAS loop over packed bucket state for lock-free hot path, lastAccess-based idle eviction, and a crisp articulation of burst-vs-smoothness (bucket capacity) and the distributed variant's atomicity shift to the store.",
+        "tradeoff": "CAS retry loops are harder to read and can spin under extreme contention on one client; eviction adds a second access pattern to reason about — both stated as conscious costs."
+      }
+    ],
+    "verificationTrace": "Bucket: rate 5/s, capacity 10, client C idle long enough to be full.\n1. Burst: 10 rapid allow(C) calls → all admitted (tokens 10→0). 11th → rejected. Burst honored, cap enforced.\n2. Refill: after 400ms, tokens = 0 + 0.4*5 = 2 → two more admits, third rejected.\n3. Race (the hidden stress case): tokens = 1, two threads call allow(C) simultaneously. Unsynchronized: both read 1, both decrement, both return true → limit exceeded. With the per-bucket critical section: one wins (tokens 1→0, true), the other sees 0 → false. Total admits over any 1s window never exceed rate + capacity.\n4. Independence: client D at tokens 0 is rejected while C is admitted — no shared state between buckets.\n5. New client race: two threads allow(E) with no bucket — both must land on the same bucket (one creation), combined admits ≤ capacity.",
+    "starterCode": {
+      "java": "import java.util.*;\nimport java.util.concurrent.*;\n\n/**\n * Per-client rate limiter. allow() must return immediately (no blocking) and\n * never admit past the configured limit, even under concurrent calls.\n * Use a monotonic clock (System.nanoTime), not wall-clock time.\n */\ninterface RateLimiter {\n    boolean allow(String clientId);\n}\n\nclass TokenBucketRateLimiter implements RateLimiter {\n\n    /**\n     * @param refillRatePerSecond tokens added per second per client\n     * @param burstCapacity       max tokens a bucket can hold (burst size)\n     */\n    TokenBucketRateLimiter(double refillRatePerSecond, int burstCapacity) {\n        // TODO\n    }\n\n    @Override\n    public boolean allow(String clientId) {\n        // TODO\n        return false;\n    }\n}\n",
+      "python": "\"\"\"Per-client rate limiter. allow() must return immediately (no blocking) and\nnever admit past the configured limit, even under concurrent calls.\nUse a monotonic clock (time.monotonic), not wall-clock time.\n\"\"\"\nimport threading\nimport time\n\n\nclass TokenBucketRateLimiter:\n    def __init__(self, refill_rate_per_second: float, burst_capacity: int):\n        # TODO\n        pass\n\n    def allow(self, client_id: str) -> bool:\n        # TODO\n        return False\n"
+    }
+  },
+  {
+    "id": "thread-safe-lru-cache",
+    "title": "Thread-Safe LRU Cache",
+    "description": "An LRU cache with O(1) get/put that stays correct under concurrent access — where even reads mutate recency.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Amazon",
+      "Google",
+      "Databricks",
+      "Rubrik"
+    ],
+    "type": "lld",
+    "timeMinutes": 45,
+    "statement": "Design a thread-safe LRU cache.\n\nFixed capacity; when full, inserting a new key evicts the least-recently-used entry. Both get and put count as \"use\".\n\nMultiple threads will hit it concurrently — your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Monitor"
+    ],
+    "requirements": [
+      "get(key) and put(key, value) in O(1) average time",
+      "At capacity, put of a NEW key evicts the least-recently-used entry; get and put both refresh recency",
+      "Thread-safe: no lost updates, no corrupted linked-list under concurrent get/put, size never exceeds capacity",
+      "Build the recency structure yourself — no LinkedHashMap / OrderedDict as the core (a plain HashMap/dict as the index is fine)",
+      "size() reports current entry count"
+    ],
+    "clarifications": [
+      {
+        "question": "Can I use LinkedHashMap (Java) or OrderedDict (Python)?",
+        "answer": "No — the hash-map-plus-doubly-linked-list structure is the exercise. A plain HashMap/dict as the key index is fine.",
+        "designImpact": "The candidate must own the DLL node surgery (unlink, push-front) — which is exactly what breaks under races."
+      },
+      {
+        "question": "Does get() really need to update recency?",
+        "answer": "Yes — that's what makes it LRU rather than FIFO, and it's why this problem is interesting concurrently.",
+        "designImpact": "Reads are writes here: every get mutates the list, which is why a read-write lock buys nothing (the follow-up trap)."
+      },
+      {
+        "question": "What should get return for a missing key, and are null/None values allowed?",
+        "answer": "Return null/None for a miss; storing null/None as a value is rejected so a miss is unambiguous.",
+        "designImpact": "No Optional wrapper needed; put(key, null) → IllegalArgumentException keeps the contract clean."
+      },
+      {
+        "question": "Do we need TTL or eviction callbacks?",
+        "answer": "Not in the core. TTL may come up as a follow-up.",
+        "designImpact": "No timer machinery; node stays {key, value, prev, next}."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness"
+    ],
+    "followUps": [
+      "A colleague suggests a ReadWriteLock so gets can run in parallel. Why is that a trap for THIS structure?",
+      "Shard the cache into N segments. What's the new eviction semantics — is it still exactly LRU? What did you trade?",
+      "Add getOrLoad(key, loader) where loader is expensive. Prevent 50 threads loading the same missing key at once — without holding the cache lock during the load.",
+      "Add per-entry TTL. Where do expired-but-not-evicted entries get cleaned, and what does that do to your lock?",
+      "Convert to LFU. Which O(1) structure replaces the single recency list?"
+    ],
+    "referenceNotes": "STRUCTURE: HashMap<K, Node> index + doubly-linked list ordered by recency (head = most recent), sentinel head/tail nodes to kill edge-case branches. get: lookup, unlink node, push to front, return value. put existing: update value, move to front. put new at capacity: evict tail.prev (remove from BOTH map and list — forgetting the map is the classic leak), insert new at front. Every operation is a few pointer swaps — O(1).\n\nTHREAD-SAFETY CRUX: one coarse lock (synchronized methods / single threading.Lock) around every operation is the CORRECT baseline answer — the critical sections are tiny pointer surgery. The interview trap is the read-write lock: gets MUTATE the recency list, so they need the write lock anyway — an RW lock adds overhead for zero parallelism. A candidate who says 'RW lock for read scaling' without noticing this has not seen that reads are writes here; probing this is mandatory (it is the #1 wrong answer in real interviews).\n\nRACES THE HIDDEN TESTS FIRE: concurrent get(A)+put(new) at capacity — unsynchronized list surgery corrupts prev/next (lost nodes, cycles), size drifts past capacity, or evicted keys remain reachable via the map. The stress test hammers a small keyspace and checks size() bound and get-after-put coherence.\n\nSHARDING (follow-up): hash key -> segment, each segment its own lock and its own LRU list. Trade: eviction becomes per-segment LRU (approximate global LRU) — a hot segment evicts entries that are globally more recent than survivors in a cold segment. This is what real caches (Caffeine, memcached) accept for throughput.\n\nSTAMPEDE (follow-up): per-key loading — a Map<K, Future<V>> of in-flight loads: first thread installs a future and loads OUTSIDE the cache lock; others await the future. Holding the cache lock during a slow load serializes the whole cache — naming that is the point.\n\nJUDGE CAVEAT (Python only): the GIL hides most pointer races, so a Python 6/6 does not prove lock discipline — weigh the verbal reasoning and whether operations are wrapped in a lock.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "dict + list with list.remove(key) for recency (O(n)), or a correct DLL with no synchronization, or synchronized-but-RW-lock with gets taking the read lock.",
+        "tradeoff": "O(n) recency defeats the point; unsynchronized DLL corrupts under races; RW-with-read-lock gets is a correctness bug — concurrent gets both mutate the list."
+      },
+      {
+        "level": "good",
+        "approach": "HashMap + hand-built DLL with sentinels, every operation under ONE coarse lock, eviction removes from map and list atomically.",
+        "tradeoff": "Fully correct with trivial reasoning; the single lock serializes all threads — acceptable because critical sections are pointer swaps, but throughput-limited on many cores."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: rejects the RW-lock suggestion with the reads-are-writes argument, offers segment sharding with the approximate-LRU trade-off named, and per-key Future-based stampede protection for getOrLoad.",
+        "tradeoff": "Sharding gives throughput but only per-segment LRU fidelity; stampede protection adds an in-flight map whose entries must be removed on load failure (or misses hang forever) — stated, not discovered."
+      }
+    ],
+    "verificationTrace": "Capacity 2.\n1. put(A,1), put(B,2) → list: B,A. get(A) → 1, list: A,B (recency refreshed).\n2. put(C,3) → capacity hit, evict LRU = B (tail), NOT A. map: {A,C}. get(B) → null.\n3. put(A,9) existing → value updated, moved to front — size still 2, nothing evicted.\n4. Race (hidden stress): threads T1: get(A), T2: put(D,4) concurrently at capacity. Unsynchronized: T1 unlinks A for the move-to-front while T2 unlinks the tail for eviction — if they touch adjacent nodes, prev/next cross-link → a node unreachable from the list but present in the map (size lies, eviction breaks). Under the single lock: operations serialize in either order; final size == 2, every map key reachable in the list, list length == map size (the invariant the stress test asserts via size() and get coherence).",
+    "starterCode": {
+      "java": "import java.util.*;\n\n/**\n * Thread-safe LRU cache, O(1) get/put. Both get and put refresh recency.\n * Build the recency list yourself — LinkedHashMap is off-limits (HashMap as\n * the index is fine). Null values are rejected.\n */\nclass LRUCache<K, V> {\n\n    LRUCache(int capacity) {\n        // TODO\n    }\n\n    /** @return value, or null on miss. Refreshes recency on hit. */\n    V get(K key) {\n        // TODO\n        return null;\n    }\n\n    /** Inserts/updates and refreshes recency; evicts LRU when a new key exceeds capacity. */\n    void put(K key, V value) {\n        // TODO\n    }\n\n    int size() {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"Thread-safe LRU cache, O(1) get/put. Both get and put refresh recency.\nBuild the recency list yourself — OrderedDict is off-limits (a plain dict as\nthe index is fine). None values are rejected.\n\"\"\"\nimport threading\n\n\nclass LRUCache:\n    def __init__(self, capacity: int):\n        # TODO\n        pass\n\n    def get(self, key):\n        \"\"\"Return value, or None on miss. Refreshes recency on hit.\"\"\"\n        # TODO\n        return None\n\n    def put(self, key, value) -> None:\n        \"\"\"Insert/update and refresh recency; evict LRU when a new key exceeds capacity.\"\"\"\n        # TODO\n\n    def size(self) -> int:\n        # TODO\n        return 0\n"
+    }
+  },
+  {
+    "id": "connection-pool",
+    "title": "Connection Pool",
+    "description": "A bounded pool of reusable connections: blocking acquire with timeout, release, validation of broken connections, and clean shutdown.",
+    "category": "Concurrency",
+    "difficulty": "Medium",
+    "companies": [
+      "Amazon",
+      "Salesforce",
+      "Atlassian",
+      "PhonePe"
+    ],
+    "type": "lld",
+    "timeMinutes": 40,
+    "statement": "Design a database connection pool.\n\nCreating a connection is expensive, so the application reuses a bounded set of them. Callers borrow a connection, use it, and return it.\n\nWe'll pin down sizing, blocking, and failure behavior as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Object Pool",
+      "Factory"
+    ],
+    "requirements": [
+      "acquire() returns a connection, blocking (with a timeout variant) when all connections are in use",
+      "release(conn) returns a connection to the pool for reuse",
+      "The pool never exceeds maxSize live connections, creating them lazily on demand",
+      "A connection that fails validation on acquire is discarded and replaced — the pool's capacity never shrinks permanently",
+      "shutdown() prevents new acquires and closes idle connections"
+    ],
+    "clarifications": [
+      {
+        "question": "Create all connections upfront or lazily?",
+        "answer": "Lazily — create on demand up to maxSize, then reuse.",
+        "designImpact": "Needs a created-count guarded against races (two threads both deciding to create the Nth+1 connection) — a subtle check-then-act."
+      },
+      {
+        "question": "What happens if a caller never releases a connection?",
+        "answer": "Assume well-behaved callers for the core. Leak detection is a follow-up.",
+        "designImpact": "No lease bookkeeping in the core path; the follow-up rewards a design where adding acquire-timestamps is additive."
+      },
+      {
+        "question": "How do I know a connection is broken?",
+        "answer": "The Connection interface has isValid() — assume it's cheap. Validate on acquire.",
+        "designImpact": "Validation sits between 'take from idle' and 'hand to caller'; a failed one is closed and the caller gets a fresh/next one, consuming no permit twice."
+      },
+      {
+        "question": "Must acquire be FIFO-fair across waiting threads?",
+        "answer": "Not required. Mention what your primitives give you by default.",
+        "designImpact": "Semaphore(fair=false) barging is acceptable; knowing fairness is a constructor flag (and costs throughput) is the depth signal."
+      }
+    ],
+    "concurrencyTypes": [
+      "scarcity"
+    ],
+    "followUps": [
+      "A caller acquired a connection 10 minutes ago and never released it. Design leak detection — what do you track, and what do you dare do about it?",
+      "Wrap the connection so release happens automatically (try-with-resources / context manager) and a double-release is harmless. What changes?",
+      "Add minIdle/maxIdle: shrink the pool when traffic drops. Which thread does the shrinking, and what race does it create with acquire?",
+      "A validation storm: the database restarts and ALL pooled connections are broken. Walk through what your pool does for the next 20 acquires.",
+      "Why is 'permits' (semaphore) separate from 'the idle queue' in your design? What breaks if you use the queue's emptiness as the only gate?"
+    ],
+    "referenceNotes": "ENTITIES: Connection (given interface: isValid(), close()), ConnectionPool (owns everything), internally: a Semaphore with maxSize permits (the CAPACITY gate), a concurrent queue of idle connections (the OBJECT store), and an AtomicInteger createdCount for lazy creation. The two-structure split is the crux: the semaphore meters HOW MANY callers may hold connections; the queue holds WHICH objects are idle. acquire(): semaphore.tryAcquire(timeout) → poll idle queue → if empty and createdCount < maxSize, CAS-increment and create → validate → hand out. release(): offer back to queue, THEN release permit (order matters: permit released before the object is back means an acquirer can win the permit and find the queue empty — they then create over maxSize unless createdCount guards it; releasing after the offer avoids the window entirely).\n\nLAZY-CREATION RACE: two threads pass 'queue empty' simultaneously; without an atomic createdCount CAS (incrementAndGet then check ≤ max, decrement on failure) the pool exceeds maxSize — this is the check-then-act the hidden stress test measures (it counts distinct live connections under load).\n\nVALIDATION: a dead connection consumed a permit the caller already holds — close it, decrement createdCount, and loop (poll next / create fresh) WITHOUT releasing/re-acquiring the permit. Capacity never shrinks because the created counter went down, allowing a replacement.\n\nSHUTDOWN: a closed flag checked at acquire entry (reject new), drain and close the idle queue; in-flight connections close on their eventual release. Interrupted waiters propagate InterruptedException.\n\nWHY NOT JUST A BLOCKING QUEUE OF CONNECTIONS? Pre-created pools can be exactly that (the queue blocks as the gate) — but lazy creation needs the permit/object split: you must admit a caller (permit) who will CREATE rather than take an existing object. A candidate who names this distinction unprompted is at the 'great' bar. Thread-safety throughout is lock-light: semaphore + concurrent queue + atomic counter, no bespoke monitor needed — recognizing that the primitives compose is the point.\n\nJUDGE CAVEAT (Python only): the GIL narrows the created-count race window, so Python passes are weaker evidence than Java — weigh the verbal permit-vs-object reasoning.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "A synchronized ArrayList of connections with busy-wait polling for availability, connection count checked with a plain int.",
+        "tradeoff": "Busy-waiting burns CPU while starving the very threads that would release; the unguarded count races past maxSize; no timeout semantics."
+      },
+      {
+        "level": "good",
+        "approach": "Semaphore(maxSize) as the capacity gate + concurrent idle queue + AtomicInteger createdCount for lazy creation; validate-and-replace on acquire; closed flag for shutdown.",
+        "tradeoff": "Correct and mostly lock-free; barging (unfair) semaphore can starve an unlucky waiter under sustained contention — acceptable and stated; release-order subtlety must be handled (offer before permit release)."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus a PooledConnection wrapper (AutoCloseable/context manager, idempotent release, guards use-after-release), acquire-timestamp leak detection with a reaper policy, and the articulated permit-vs-object-store distinction.",
+        "tradeoff": "The wrapper adds an indirection layer and its idempotency needs a CAS'd released flag; a reaper that force-reclaims risks closing a connection mid-use — the honest answer is log-and-alert by default, reclaim only with cooperative cancellation."
+      }
+    ],
+    "verificationTrace": "Pool maxSize 2, factory counts creations.\n1. acquire() → no idle, created 0<2 → create #1, hand out. acquire() → create #2. Two live, zero idle.\n2. Third acquire(timeout=200ms) → semaphore has no permits → blocks → times out → null/exception. Created count still 2 (no over-creation).\n3. release(#1) → idle queue [#1], permit freed. Blocked/new acquire → gets #1 (reused, factory NOT called).\n4. Break #1 (isValid false). acquire() → permit ok → polls #1 → validation fails → close, createdCount 2→1 → queue empty, 1<2 → create #3. Caller gets a working connection; capacity intact.\n5. Race (hidden stress): 8 threads acquire/release for 2s — distinct live connections never exceed 2 (the lazy-creation CAS holds), every acquire eventually succeeds (no lost permits), shutdown() afterwards closes idle and rejects new acquires.",
+    "starterCode": {
+      "java": "import java.util.*;\nimport java.util.concurrent.*;\nimport java.util.function.Supplier;\n\ninterface Connection {\n    boolean isValid();\n    void close();\n}\n\n/**\n * Bounded, lazily-populated connection pool. acquire blocks (up to timeoutMs)\n * when all maxSize connections are in use; broken connections are replaced\n * without shrinking capacity.\n */\nclass ConnectionPool {\n\n    ConnectionPool(int maxSize, Supplier<Connection> factory) {\n        // TODO\n    }\n\n    /**\n     * @return a valid connection, or null if none became available within timeoutMs\n     */\n    Connection acquire(long timeoutMs) throws InterruptedException {\n        // TODO\n        return null;\n    }\n\n    void release(Connection connection) {\n        // TODO\n    }\n\n    /** Rejects new acquires and closes idle connections. */\n    void shutdown() {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"Bounded, lazily-populated connection pool. acquire blocks (up to timeout_ms)\nwhen all max_size connections are in use; broken connections are replaced\nwithout shrinking capacity.\n\"\"\"\nimport threading\nfrom typing import Callable, Optional\n\n\nclass Connection:\n    def is_valid(self) -> bool: ...\n    def close(self) -> None: ...\n\n\nclass ConnectionPool:\n    def __init__(self, max_size: int, factory: Callable[[], Connection]):\n        # TODO\n        pass\n\n    def acquire(self, timeout_ms: int) -> Optional[Connection]:\n        \"\"\"Return a valid connection, or None if none available within timeout_ms.\"\"\"\n        # TODO\n        return None\n\n    def release(self, connection: Connection) -> None:\n        # TODO\n        pass\n\n    def shutdown(self) -> None:\n        \"\"\"Reject new acquires and close idle connections.\"\"\"\n        # TODO\n        pass\n"
+    }
+  },
+  {
+    "id": "priority-task-queue",
+    "title": "Priority Producer-Consumer",
+    "description": "A blocking task queue where consumers always take the highest-priority task, with FIFO order within a priority and graceful shutdown.",
+    "category": "Concurrency",
+    "difficulty": "Medium",
+    "companies": [
+      "Uber",
+      "Swiggy",
+      "Flipkart",
+      "LinkedIn"
+    ],
+    "type": "lld",
+    "timeMinutes": 40,
+    "statement": "Design a task queue for a worker pool.\n\nProducers submit tasks with a priority; worker threads take and execute them, most important first.\n\nWe'll pin down ordering, blocking, and shutdown semantics as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Producer-Consumer",
+      "Monitor"
+    ],
+    "requirements": [
+      "submit(task, priority) with priorities HIGH / MEDIUM / LOW",
+      "take() returns the highest-priority pending task, blocking when the queue is empty",
+      "Within the same priority, tasks come out in submission order (stable FIFO)",
+      "Thread-safe under many producers and consumers: no lost or duplicated tasks",
+      "shutdown() lets consumers drain remaining tasks, then unblocks them permanently"
+    ],
+    "clarifications": [
+      {
+        "question": "Can LOW tasks starve forever while HIGH keeps arriving?",
+        "answer": "In the core, yes — strict priority. Preventing starvation (aging) is a follow-up.",
+        "designImpact": "No aging machinery in the core; the follow-up rewards a design where priority is computed, not stored, so aging is a formula change."
+      },
+      {
+        "question": "Is the priority set fixed, or arbitrary integers?",
+        "answer": "Three fixed levels is fine. Say what changes if it becomes arbitrary integers.",
+        "designImpact": "Three levels permit a queue-per-level design; arbitrary ints push toward a heap — knowing BOTH and picking one consciously is the signal."
+      },
+      {
+        "question": "Is the queue bounded?",
+        "answer": "Unbounded for the core. Backpressure is a follow-up.",
+        "designImpact": "submit never blocks in the core — one condition variable (notEmpty) suffices."
+      },
+      {
+        "question": "What does take() do after shutdown when the queue is empty?",
+        "answer": "Return null / raise a Closed error — it must not block forever.",
+        "designImpact": "The wait loop needs a closed flag in its condition: while empty AND not closed — and shutdown must notifyAll."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination"
+    ],
+    "followUps": [
+      "Same-priority FIFO: prove your structure gives it. If you used a binary heap, what extra field makes it stable — and why does the heap alone fail?",
+      "Add aging: a LOW task waiting 30s should outrank fresh HIGH tasks. Change your design with minimal surgery.",
+      "Make the queue bounded. Which second condition variable appears, and what deadlock does signalling the wrong one create?",
+      "Workers should shut down gracefully: finish current task, drain the queue, exit. Compare a closed-flag design with poison-pill sentinels — when does each win?",
+      "One producer submits a burst of 10k HIGH tasks. What happens to tail latency for MEDIUM, and what policy would you offer the team?"
+    ],
+    "referenceNotes": "STRUCTURE CHOICE (the crux): with 3 fixed priorities, three FIFO deques + one lock + one notEmpty condition is the cleanest correct design — take() scans HIGH→MED→LOW under the lock; FIFO-within-priority is free. The heap alternative (single PriorityQueue on (priority, sequenceNumber)) generalizes to arbitrary priorities but needs the monotonically-increasing sequence number for stability — a bare heap on priority alone REORDERS equal-priority tasks (heaps are not stable), which the hidden test catches by submitting a marked sequence at one priority.\n\nWAIT DISCIPLINE: take() waits in a while loop on (all queues empty AND not closed); every submit signals notEmpty. Same monitor rules as any blocking queue: while-not-if (two consumers racing a single submit), signal after state change, all under one lock. shutdown(): set closed, notifyAll — waiters re-check, drain remaining tasks on subsequent takes, and return null only when empty AND closed (drain semantics, not abandon semantics).\n\nTHREAD-SAFETY: one lock over the whole structure is right — operations are O(1)/O(log n) pointer work. Per-priority locks are over-engineering that breaks the atomic 'scan all three levels' in take().\n\nAGING (follow-up): effective priority = base + waitTime * rate. With queues-per-level, aging means periodically promoting aged tasks between queues (a sweep under the lock); with a heap, you cannot cheaply re-key in place — the standard trick is lazy re-insertion or epoch-based rebuilds. Designing priority as computed-not-stored makes this a formula change.\n\nBOUNDED (follow-up): a second condition notFull; producers wait on it, consumers signal it after take. Signalling the WRONG condition (producer signals notFull) leaves consumers asleep with work available → deadlock — the classic two-condition bug.\n\nSHUTDOWN COMPARISON: closed-flag keeps the queue drainable and idempotent; poison pills need exactly one pill per consumer (fragile when consumer count changes) but need no flag checks in the hot loop — pills win when consumers are external/opaque, flag wins when you own the loop.\n\nAll of this is thread coordination — locks, conditions, and signalling discipline are the entire content of the problem.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Three unsynchronized lists with consumers busy-polling each in turn; shutdown by killing threads.",
+        "tradeoff": "Races lose/duplicate tasks; polling burns CPU and adds latency; killed consumers drop in-flight work."
+      },
+      {
+        "level": "good",
+        "approach": "Three deques under one lock with a notEmpty condition (while-loop wait), closed-flag shutdown with drain semantics; or equivalently a heap keyed (priority, seq).",
+        "tradeoff": "Single lock serializes producers and consumers — fine for O(1) critical sections; strict priority starves LOW under sustained HIGH load (stated, deferred to aging)."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: stability argued precisely (seq number or FIFO deques), aging designed as computed priority with promotion sweep, bounded variant with two conditions and the wrong-signal deadlock named, closed-flag vs poison-pill trade-off articulated.",
+        "tradeoff": "Aging sweeps add periodic O(n) work under the lock; bounded queues transfer stall from memory to producers (backpressure is a feature but callers must handle blocking submit) — both stated as conscious choices."
+      }
+    ],
+    "verificationTrace": "1. submit(A, LOW); submit(B, HIGH); submit(C, MEDIUM); submit(D, HIGH). take() ×4 → B, D (HIGH FIFO: B before D), C, A. Stability and priority both visible.\n2. Empty queue: consumer calls take() → blocks. submit(E, LOW) → consumer wakes, gets E. Two consumers + one submit: exactly one gets E, the other re-checks (while!) and sleeps.\n3. shutdown() with [F, G] pending: take() → F, take() → G (drain), take() → null immediately (closed + empty, no block). New submit after shutdown → rejected.\n4. Hidden stress: 4 producers × 3000 tasks at mixed priorities, 4 consumers — every task consumed exactly once (no loss/dup), all HIGH tasks with seq markers come out in submission order relative to each other, run completes without deadlock inside the watchdog.",
+    "starterCode": {
+      "java": "import java.util.*;\n\nenum Priority { HIGH, MEDIUM, LOW }\n\n/**\n * Blocking priority task queue. take() returns the highest-priority pending\n * task (FIFO within a priority), blocking while empty. After shutdown(),\n * consumers drain what remains, then take() returns null instead of blocking.\n */\nclass PriorityTaskQueue<T> {\n\n    /** Rejects submissions after shutdown (throw IllegalStateException). */\n    void submit(T task, Priority priority) {\n        // TODO\n    }\n\n    /**\n     * @return highest-priority task (FIFO within priority); null when the\n     *         queue is shut down AND drained. Blocks otherwise.\n     */\n    T take() throws InterruptedException {\n        // TODO\n        return null;\n    }\n\n    /** Stop accepting tasks; wake all blocked consumers to drain and exit. */\n    void shutdown() {\n        // TODO\n    }\n\n    int size() {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"Blocking priority task queue. take() returns the highest-priority pending\ntask (FIFO within a priority), blocking while empty. After shutdown(),\nconsumers drain what remains, then take() returns None instead of blocking.\n\"\"\"\nimport threading\nfrom collections import deque\nfrom enum import Enum\n\n\nclass Priority(Enum):\n    HIGH = 0\n    MEDIUM = 1\n    LOW = 2\n\n\nclass PriorityTaskQueue:\n    def __init__(self):\n        # TODO\n        pass\n\n    def submit(self, task, priority: Priority) -> None:\n        \"\"\"Reject submissions after shutdown (raise RuntimeError).\"\"\"\n        # TODO\n\n    def take(self):\n        \"\"\"Return highest-priority task (FIFO within priority); None when shut\n        down AND drained. Blocks otherwise.\"\"\"\n        # TODO\n        return None\n\n    def shutdown(self) -> None:\n        \"\"\"Stop accepting tasks; wake all blocked consumers to drain and exit.\"\"\"\n        # TODO\n\n    def size(self) -> int:\n        # TODO\n        return 0\n"
+    }
+  },
+  {
+    "id": "read-write-lock",
+    "title": "Read-Write Lock from Primitives",
+    "description": "Build a read-write lock from a mutex and condition variables: concurrent readers, exclusive writers, and a defensible fairness policy.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Google",
+      "Databricks",
+      "Adobe",
+      "Rubrik"
+    ],
+    "type": "lld",
+    "timeMinutes": 45,
+    "statement": "Implement a read-write lock — without using your language's built-in one.\n\nMany threads read a shared structure; occasionally one writes. Readers may overlap each other; a writer needs exclusive access.\n\nWe'll pin down the fairness policy as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Monitor"
+    ],
+    "requirements": [
+      "readLock()/readUnlock(): any number of readers may hold the lock simultaneously",
+      "writeLock()/writeUnlock(): a writer holds it exclusively — no readers, no other writers",
+      "Built from a plain mutex + condition variables (no ReentrantReadWriteLock / no library RW locks)",
+      "A continuous stream of readers must not starve a waiting writer indefinitely — state and implement your policy",
+      "Blocked threads wait efficiently (no spinning); interruption propagates"
+    ],
+    "clarifications": [
+      {
+        "question": "Does the lock need to be reentrant (same thread re-acquiring)?",
+        "answer": "No — non-reentrant is fine. Say what reentrancy would require.",
+        "designImpact": "No per-thread hold counts; a candidate can note reentrancy needs a ThreadLocal/owner map as a one-liner."
+      },
+      {
+        "question": "Which side gets preference — readers or writers?",
+        "answer": "Your call, but you must prevent writer starvation and be able to defend the reader-side cost.",
+        "designImpact": "Writer-preference (readers wait if a writer is waiting) is the expected default; the candidate owns the reader-starvation counter-argument."
+      },
+      {
+        "question": "Do we need lock downgrading or upgrading?",
+        "answer": "Not in the core. Both come up as follow-ups — one of them is a trap.",
+        "designImpact": "Downgrade (write→read) is safe and additive; upgrade (read→write) deadlocks when two readers try simultaneously — the follow-up tests whether they see it."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination",
+      "correctness"
+    ],
+    "followUps": [
+      "Two readers both decide to upgrade to a write lock at the same time. Trace exactly why your lock deadlocks, and what the standard resolution is.",
+      "Your writer-preference starves READERS under a stream of writers. Sketch the FIFO-fair alternative — what queue state do you add?",
+      "Implement downgrade: a writer becomes a reader without releasing exclusivity in between. Why is the reverse not symmetric?",
+      "Add tryReadLock(timeoutMs). What does a timed condition wait return, and what must you re-check after a spurious wakeup?",
+      "Java's StampedLock offers optimistic reads with validation. When does that beat your lock, and what does the reader have to do differently?"
+    ],
+    "referenceNotes": "STATE (all guarded by ONE mutex): activeReaders, activeWriter (boolean or count 0/1), waitingWriters, plus two conditions: readersGo, writersGo. readLock: wait WHILE (activeWriter OR waitingWriters > 0) — the waitingWriters term IS the writer-preference policy; then activeReaders++. readUnlock: activeReaders--, if it hits 0 signal writersGo. writeLock: waitingWriters++, wait WHILE (activeWriter OR activeReaders > 0), waitingWriters--, activeWriter = true. writeUnlock: activeWriter = false, then signalling policy: prefer writers (signal writersGo if waitingWriters > 0 else broadcast readersGo) — broadcast to readers because ALL may proceed; signal (not broadcast) to writers because only one can.\n\nCLASSIC BUGS the hidden tests catch: (1) readers admitted while a writer waits forever (no waitingWriters in the reader gate) → writer-starvation watchdog fails; (2) missed signal when the last reader leaves (forgetting the ==0 check) → writer deadlocks; (3) if-instead-of-while → a reader admitted alongside an active writer after a spurious/raced wakeup → mutual-exclusion violation detected by concurrent counters; (4) broadcast-vs-signal confusion → sleeping readers never wake after the last writer.\n\nWRITER-PREFERENCE TRADE-OFF: readers arriving while writers queue wait even though the lock is read-held — read throughput drops to serialize around writers; the alternative (FIFO/fair) queues arrival order (a wait-queue of nodes, essentially building AQS by hand) and makes NEITHER side starvable at the cost of read parallelism when writes interleave. Candidates should name the trade-off, pick one, and defend it.\n\nUPGRADE DEADLOCK (follow-up): reader A and reader B both hold read; both request write and wait for readers==0 — each waits on the other, forever. Resolution: no in-place upgrade — release-then-acquire (accepting the gap), or a dedicated upgradeable-read mode that at most ONE thread may hold (how ReentrantReadWriteLock avoids offering upgrade at all).\n\nMUTUAL EXCLUSION PROOF OBLIGATION: every state transition under the single mutex; conditions only ever re-checked in while loops — this is the purest monitor-discipline problem in the track, and the whole design is thread-safety.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "A single mutex for both read and write paths (no reader concurrency), or reader/writer counters mutated without a common lock, or an 'if' guard on the waits.",
+        "tradeoff": "The single mutex is correct but defeats the entire purpose (readers serialize); racy counters admit readers during writes; 'if' guards break under spurious wakeups and signal races."
+      },
+      {
+        "level": "good",
+        "approach": "One mutex + activeReaders/activeWriter/waitingWriters + two conditions, writer-preference in the reader gate, last-reader-out signals the writer, writers broadcast to readers on exit.",
+        "tradeoff": "Writers can't starve, but a sustained writer stream now starves readers — acknowledged and accepted; signalling discipline (who wakes whom, signal vs broadcast) carries the correctness burden."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: the upgrade deadlock traced unprompted, downgrade implemented (acquire read inside write before releasing write), FIFO-fair alternative sketched with a wait queue, and timed waits handling remaining-time re-waits correctly.",
+        "tradeoff": "FIFO fairness requires per-waiter queue nodes (substantially more state) and surrenders read batching; downgrade adds an asymmetric API users must understand (and upgrade must stay forbidden) — trade-offs named, not stumbled into."
+      }
+    ],
+    "verificationTrace": "1. R1 readLock, R2 readLock → both proceed (activeReaders 2). W1 writeLock → readers active → waits, waitingWriters 1.\n2. R3 readLock → writer waiting → R3 waits (writer preference — R3 does NOT slip in).\n3. R1 readUnlock (activeReaders 1, no signal), R2 readUnlock (activeReaders 0 → signal writersGo). W1 wakes, re-checks (while!): no readers, no writer → proceeds exclusively.\n4. During W1: R3 still waiting; W2 writeLock waits. W1 writeUnlock → policy: waitingWriters>0 → signal writersGo → W2 goes before R3 (writers drain first), then W2 exit broadcasts readersGo → R3 finally reads.\n5. Hidden stress: N readers/writers hammering a shared counter — writer increments are never lost or interleaved with reads (exclusivity), concurrent readers observed overlapping (parallelism actually happens), and a writer enqueued under continuous reader arrivals acquires within the watchdog (no starvation).",
+    "starterCode": {
+      "java": "/**\n * Read-write lock built from a plain monitor (synchronized/wait/notify or a\n * single Lock + Conditions). No java.util.concurrent.locks.ReadWriteLock.\n * Non-reentrant. A waiting writer must not be starved by new readers.\n */\nclass SimpleReadWriteLock {\n\n    void readLock() throws InterruptedException {\n        // TODO\n    }\n\n    void readUnlock() {\n        // TODO\n    }\n\n    void writeLock() throws InterruptedException {\n        // TODO\n    }\n\n    void writeUnlock() {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"Read-write lock built from a plain Lock + Condition(s). No library RW locks.\nNon-reentrant. A waiting writer must not be starved by new readers.\n\"\"\"\nimport threading\n\n\nclass SimpleReadWriteLock:\n    def __init__(self):\n        # TODO\n        pass\n\n    def read_lock(self) -> None:\n        # TODO\n        pass\n\n    def read_unlock(self) -> None:\n        # TODO\n        pass\n\n    def write_lock(self) -> None:\n        # TODO\n        pass\n\n    def write_unlock(self) -> None:\n        # TODO\n        pass\n"
+    }
+  },
+  {
+    "id": "multithreaded-fizzbuzz",
+    "title": "Multithreaded FizzBuzz (Print in Order)",
+    "description": "Four threads with fixed roles coordinate to print FizzBuzz in the correct sequence — the on-ramp to condition-variable discipline.",
+    "category": "Concurrency",
+    "difficulty": "Easy",
+    "companies": [
+      "Google",
+      "Adobe",
+      "Salesforce"
+    ],
+    "type": "lld",
+    "timeMinutes": 25,
+    "statement": "FizzBuzz, but concurrent.\n\nFour threads share one counter from 1 to n: one prints numbers, one prints \"fizz\" (÷3), one prints \"buzz\" (÷5), one prints \"fizzbuzz\" (÷15). Output must come out exactly as classic FizzBuzz.\n\nEach thread runs ONE of the four role methods — your job is the coordination. Your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Monitor"
+    ],
+    "requirements": [
+      "Four role methods (number / fizz / buzz / fizzbuzz), each executed by its own thread",
+      "Combined output equals sequential FizzBuzz for 1..n, in order",
+      "Threads wait efficiently when it's not their turn — no busy-spinning",
+      "All four threads terminate when the sequence completes"
+    ],
+    "clarifications": [
+      {
+        "question": "May I use one shared lock and condition for all four threads?",
+        "answer": "Yes — a single monitor with each thread waiting for 'my turn' is the expected shape. Semaphores are an equally valid alternative.",
+        "designImpact": "One condition + while(not my turn) wait + notifyAll is the whole design; four dedicated semaphores trade broadcast wakeups for targeted handoff."
+      },
+      {
+        "question": "How do threads know the sequence is finished?",
+        "answer": "When the shared counter passes n, every role method must return — including threads currently waiting.",
+        "designImpact": "The wait predicate needs a termination clause (counter > n), and the last printer must wake everyone — a missed final notifyAll leaves threads parked forever."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination"
+    ],
+    "followUps": [
+      "You used notifyAll — three threads wake, discover it's not their turn, and sleep again. What's the cost, and how do four semaphores eliminate it?",
+      "Generalize: k threads print 1..n round-robin (thread i prints numbers where num % k == i). What changes in your predicate?"
+    ],
+    "referenceNotes": "SHAPE: shared counter current starting at 1, one lock, one condition. Each role method loops: lock; wait WHILE (current <= n AND it is not my turn); if current > n, exit; print; current++; notifyAll; unlock. 'My turn' predicates: fizzbuzz when %15==0, fizz when %3==0 and %15!=0, buzz when %5==0 and %15!=0, number otherwise — the predicates must be mutually exclusive and exhaustive or two threads claim the same number (duplicate) or none does (deadlock).\n\nTHE THREE BUGS THE HIDDEN TEST CATCHES: (1) if-guard instead of while → a spuriously woken thread prints out of turn → sequence corrupted; (2) missing termination clause in the wait predicate or missing final notifyAll → threads park forever after n → watchdog timeout; (3) busy-spin (while not my turn: pass) → output correct but CPU probe fails.\n\nSEMAPHORE ALTERNATIVE (the 'great' shape): four semaphores, exactly one holding a permit at any time; after printing, compute WHOSE turn is next and release exactly that semaphore — targeted handoff, zero wasted wakeups. The cost: the 'who is next' routing logic lives in every thread, and termination requires releasing ALL semaphores at the end so blocked threads can exit.\n\nnotifyAll COST: with 4 threads it's trivial (3 wasted wakeups per step); the follow-up generalization to k threads makes it O(k) wakeups per print — semaphore/targeted handoff becomes O(1). This scaling argument is the entire point of the follow-up.\n\nThread-safety here is pure coordination: there is no data to corrupt beyond the counter — the sequencing discipline (wait predicate + signal after state change, all under one lock) is what is being tested.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Busy-wait loops checking the counter (while current % 3 != 0: pass), or an if-guard around wait, or per-thread sleep-and-poll.",
+        "tradeoff": "Correct-looking output on a quiet machine, but burns four cores, breaks under spurious wakeups, and fails the CPU probe."
+      },
+      {
+        "level": "good",
+        "approach": "Single monitor: while-loop wait on (not my turn AND not done), print, increment, notifyAll; termination clause wakes and releases all threads at n.",
+        "tradeoff": "Simple and correct; every step wakes all four threads (3 uselessly) — negligible at k=4, and stated as the scaling limit."
+      },
+      {
+        "level": "great",
+        "approach": "Four semaphores with targeted next-turn handoff (exactly one permit live), termination releases all; can articulate the notifyAll O(k) vs handoff O(1) wakeup argument for the k-thread generalization.",
+        "tradeoff": "Turn-routing logic is duplicated into each role and must stay in sync with the predicates; a routing bug deadlocks silently instead of just wasting wakeups."
+      }
+    ],
+    "verificationTrace": "n = 15.\n1. current=1: number's predicate true, others wait. Prints 1, current→2, notifyAll.\n2. current=3: fizz wakes among all four; fizz's predicate true (÷3, not ÷15); others re-check (while!) and sleep. Prints fizz.\n3. current=15: fizzbuzz's turn — fizz must NOT claim it (its predicate excludes ÷15). Prints fizzbuzz, current→16.\n4. Termination: current=16 > n — every waiting thread's predicate now false but termination clause true → all four return. No thread left parked (final notifyAll).\n5. Hidden test: interleaved output collected across threads equals the sequential FizzBuzz string exactly; a CPU probe during a deliberate stall confirms waiting threads burn ~0 CPU.",
+    "starterCode": {
+      "java": "import java.util.function.IntConsumer;\n\n/**\n * Four threads each call ONE of the methods below concurrently. Together they\n * must print classic FizzBuzz for 1..n, in order, then all return.\n * printNumber accepts the current number; the others print their word.\n */\nclass FizzBuzzOrchestrator {\n\n    FizzBuzzOrchestrator(int n) {\n        // TODO\n    }\n\n    /** Called by thread A: prints numbers not divisible by 3 or 5. */\n    void number(IntConsumer printNumber) throws InterruptedException {\n        // TODO\n    }\n\n    /** Called by thread B: prints \"fizz\" for multiples of 3 (not 15). */\n    void fizz(Runnable printFizz) throws InterruptedException {\n        // TODO\n    }\n\n    /** Called by thread C: prints \"buzz\" for multiples of 5 (not 15). */\n    void buzz(Runnable printBuzz) throws InterruptedException {\n        // TODO\n    }\n\n    /** Called by thread D: prints \"fizzbuzz\" for multiples of 15. */\n    void fizzbuzz(Runnable printFizzBuzz) throws InterruptedException {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"Four threads each call ONE of the methods below concurrently. Together they\nmust print classic FizzBuzz for 1..n, in order, then all return.\nprint_number receives the current number; the others print their word.\n\"\"\"\nimport threading\nfrom typing import Callable\n\n\nclass FizzBuzzOrchestrator:\n    def __init__(self, n: int):\n        # TODO\n        pass\n\n    def number(self, print_number: Callable[[int], None]) -> None:\n        \"\"\"Thread A: numbers not divisible by 3 or 5.\"\"\"\n        # TODO\n\n    def fizz(self, print_fizz: Callable[[], None]) -> None:\n        \"\"\"Thread B: 'fizz' for multiples of 3 (not 15).\"\"\"\n        # TODO\n\n    def buzz(self, print_buzz: Callable[[], None]) -> None:\n        \"\"\"Thread C: 'buzz' for multiples of 5 (not 15).\"\"\"\n        # TODO\n\n    def fizzbuzz(self, print_fizzbuzz: Callable[[], None]) -> None:\n        \"\"\"Thread D: 'fizzbuzz' for multiples of 15.\"\"\"\n        # TODO\n"
+    }
+  },
+  {
+    "id": "job-scheduler",
+    "title": "In-Memory Job Scheduler",
+    "description": "Schedule one-shot and recurring jobs with a delay heap, a dispatcher that sleeps until the next deadline, and a worker pool.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Google",
+      "Uber",
+      "Atlassian",
+      "Flipkart",
+      "Salesforce"
+    ],
+    "type": "lld",
+    "timeMinutes": 60,
+    "statement": "Design an in-memory job scheduler.\n\nCallers schedule tasks to run after a delay, or repeatedly at an interval. The scheduler runs them at the right time on a pool of worker threads. Jobs can be cancelled.\n\nWe'll pin down timing semantics as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Producer-Consumer",
+      "Command",
+      "Monitor"
+    ],
+    "requirements": [
+      "schedule(task, delayMs) → jobId: runs once after the delay",
+      "scheduleRecurring(task, intervalMs) → jobId: runs repeatedly; choose and justify fixed-rate vs fixed-delay semantics",
+      "cancel(jobId): a pending job never runs again; a currently-executing run is not aborted",
+      "Jobs execute on a bounded worker pool — a slow job must not delay OTHER due jobs beyond worker availability",
+      "The dispatcher sleeps until the earliest deadline (no polling loop), and wakes early when a sooner job is scheduled",
+      "shutdown() stops dispatching; running jobs finish"
+    ],
+    "clarifications": [
+      {
+        "question": "Does anything need to survive a restart?",
+        "answer": "No — purely in-memory. Persistence is out of scope.",
+        "designImpact": "No write-ahead anything; the whole design is the heap + dispatcher + pool."
+      },
+      {
+        "question": "For recurring jobs: if a run takes longer than the interval, do runs overlap?",
+        "answer": "No overlapping runs of the same job. Pick fixed-rate or fixed-delay for the next run and justify it.",
+        "designImpact": "Re-scheduling must happen AFTER the run completes (fixed-delay: now+interval; fixed-rate: lastPlanned+interval with catch-up policy) — scheduling the next run at dispatch time would allow overlap."
+      },
+      {
+        "question": "How precise must firing be?",
+        "answer": "Best-effort within a few milliseconds when a worker is free. If all workers are busy, due jobs queue.",
+        "designImpact": "Dispatcher hands due jobs to the pool's queue rather than executing inline — separating 'due' from 'running' is the architecture."
+      },
+      {
+        "question": "What clock?",
+        "answer": "Monotonic. Wall-clock scheduling (run at 3pm) is out of scope.",
+        "designImpact": "Deadlines stored as monotonic nanos; no timezone/DST machinery."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination",
+      "scarcity"
+    ],
+    "followUps": [
+      "A job is scheduled for 10s from now; the dispatcher sleeps 10s. Now someone schedules a job for 1s from now. Walk through exactly how your dispatcher wakes up in time.",
+      "Fixed-rate with a stalled system: a 1s-interval job missed 30 fires while workers were wedged. Fire 30 times in a burst, or skip? Design the catch-up policy.",
+      "cancel() races with the dispatcher popping that same job. Where is the linearization point — how do you guarantee a cancelled job never runs?",
+      "1000 recurring jobs all fire at :00 every minute (thundering herd). What do you add?",
+      "Replace your dispatcher+heap with a hashed timing wheel. What gets better, what gets worse?"
+    ],
+    "referenceNotes": "ARCHITECTURE: (1) a min-heap of ScheduledJob{id, task, nextRunNanos, intervalMs?, cancelled} keyed by nextRunNanos, guarded by one lock with one condition; (2) ONE dispatcher thread: loop { lock; while heap empty or head not due → timed-wait until head's deadline (or indefinitely if empty); pop due jobs; unlock; hand them to the worker queue }; (3) a bounded worker pool (this problem composes the bounded blocking queue). The three-part separation — timing (heap), dispatch (one thread), execution (pool) — is the crux; candidates who execute jobs on the dispatcher thread serialize everything behind the slowest job.\n\nEARLY WAKE (the follow-up everyone fails): schedule() inserts into the heap and, IF the new job became the head, signals the condition — the dispatcher's timed wait returns early, re-reads the new head, re-sleeps for the shorter deadline. Without that signal the 1s job waits 10s. This is textbook wait/notify with a deadline recompute loop: awaitNanos(remaining) in a while loop re-deriving remaining from the current head each iteration.\n\nCANCEL RACE: cancelled is a flag on the job checked by the WORKER immediately before execution (the linearization point) — the dispatcher may already have popped the job when cancel() lands, so a heap-removal-only cancel is insufficient. Flag + check-before-run makes cancel() correct regardless of where the job is in flight; lazy removal (leave cancelled entries in the heap, discard on pop) keeps cancel O(1).\n\nRECURRING WITHOUT OVERLAP: the worker re-schedules the next run AFTER task completion — fixed-delay: now + interval (drifts, never overlaps, self-healing under load); fixed-rate: nextPlanned += interval (no drift, but needs a catch-up policy when behind: fire-all / fire-once-and-skip / cap-burst). Fixed-delay is the safer default for in-memory schedulers; naming the policy question matters more than the choice.\n\nTHUNDERING HERD: add jitter (interval ± random few %) or hash-spread initial offsets.\n\nTIMING WHEEL (follow-up): O(1) insert/expire vs heap's O(log n), at the cost of tick granularity and wheel memory; wins at very high job counts (Netty, Kafka use it).\n\nTHREAD-SAFETY SURFACE: heap mutations and condition signalling under one lock; job flag is the cross-thread cancellation contract; worker pool provides its own queue safety. The hidden tests fire: on-time execution, early-wake insertion, cancel-before-fire, no-overlap recurring, and slow-job-doesn't-block-due-job.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "One thread per scheduled job sleeping for its delay; or a dispatcher polling the heap every 10ms; or executing jobs inline on the dispatcher thread.",
+        "tradeoff": "Thread-per-job dies at scale and cancels awkwardly; polling trades CPU for latency and still misses the early-wake case cleanly; inline execution lets one slow job delay every other due job."
+      },
+      {
+        "level": "good",
+        "approach": "Min-heap + single dispatcher with timed condition wait until the head's deadline, early-wake signal when a new head is inserted, worker pool for execution, cancel via lazy flag checked before run, fixed-delay recurrence re-scheduled post-run.",
+        "tradeoff": "Fixed-delay drifts under load (each run pushes the next later) — accepted and stated; the heap lock is a single point of contention, fine until job counts get extreme."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: fixed-rate offered with an explicit catch-up policy, jitter for herd smoothing, the cancel linearization point articulated, and the timing-wheel trade-off (O(1) vs granularity) sketched for scale.",
+        "tradeoff": "Fixed-rate catch-up semantics are a product decision exposed as configuration (burst vs skip has user-visible consequences); a timing wheel adds fixed memory and tick imprecision — named as the price of O(1)."
+      }
+    ],
+    "verificationTrace": "Workers: 2. t=0.\n1. schedule(A, 300ms), schedule(B, 100ms) → heap head B. Dispatcher timed-waits 100ms.\n2. t=50ms: schedule(C, 10ms) → C becomes head → signal → dispatcher wakes early, re-computes, waits 10ms. t=60ms: C fires. (Without the early-wake signal, C would have fired at 100ms with B.)\n3. t=100ms: B due → handed to pool. B's task takes 500ms (slow). t=300ms: A due → dispatcher pops it immediately; the OTHER worker runs A on time — slow B delayed nothing.\n4. cancel(A2) where A2 was scheduled for t=400ms: flag set; at t=400ms dispatcher pops A2, worker sees cancelled → skips. A2 never runs.\n5. Recurring R every 100ms, run takes 250ms: fixed-delay → runs at t≈0-250, 350-600, 700-… — no overlap, drift visible and accepted. Hidden test asserts zero overlapping executions of R and all gaps ≥ interval.\n6. shutdown(): dispatcher exits, in-flight runs finish, subsequent schedule() rejected.",
+    "starterCode": {
+      "java": "import java.util.*;\nimport java.util.concurrent.*;\n\n/**\n * In-memory job scheduler: one-shot and recurring jobs on a bounded worker\n * pool. The dispatcher must sleep until the next deadline (no polling) and\n * wake early when a sooner job arrives. Cancelled jobs never run.\n */\nclass JobScheduler {\n\n    JobScheduler(int workerThreads) {\n        // TODO\n    }\n\n    /** Run task once after delayMs. @return job id */\n    String schedule(Runnable task, long delayMs) {\n        // TODO\n        return null;\n    }\n\n    /** Run task repeatedly, intervalMs apart (no overlapping runs). @return job id */\n    String scheduleRecurring(Runnable task, long intervalMs) {\n        // TODO\n        return null;\n    }\n\n    /** Pending job never runs again; an in-flight run is not aborted. */\n    void cancel(String jobId) {\n        // TODO\n    }\n\n    /** Stop dispatching; running jobs finish. */\n    void shutdown() {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"In-memory job scheduler: one-shot and recurring jobs on a bounded worker\npool. The dispatcher must sleep until the next deadline (no polling) and wake\nearly when a sooner job arrives. Cancelled jobs never run.\n\"\"\"\nimport threading\nfrom typing import Callable\n\n\nclass JobScheduler:\n    def __init__(self, worker_threads: int):\n        # TODO\n        pass\n\n    def schedule(self, task: Callable[[], None], delay_ms: int) -> str:\n        \"\"\"Run task once after delay_ms. Returns job id.\"\"\"\n        # TODO\n        return \"\"\n\n    def schedule_recurring(self, task: Callable[[], None], interval_ms: int) -> str:\n        \"\"\"Run task repeatedly, interval_ms apart (no overlapping runs). Returns job id.\"\"\"\n        # TODO\n        return \"\"\n\n    def cancel(self, job_id: str) -> None:\n        \"\"\"Pending job never runs again; an in-flight run is not aborted.\"\"\"\n        # TODO\n\n    def shutdown(self) -> None:\n        \"\"\"Stop dispatching; running jobs finish.\"\"\"\n        # TODO\n"
+    }
+  },
+  {
+    "id": "concurrent-message-broker",
+    "title": "Concurrent Message Broker (mini-Kafka)",
+    "description": "An in-process pub-sub broker: append-only topic logs, pull-based consumers with offsets, independent consumer groups, bounded retention.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Confluent",
+      "Uber",
+      "Flipkart",
+      "LinkedIn",
+      "Razorpay"
+    ],
+    "type": "lld",
+    "timeMinutes": 60,
+    "statement": "Design an in-process message broker.\n\nProducers publish messages to named topics. Multiple independent subscribers each want to see every message on the topics they follow, at their own pace.\n\nWe'll pin down delivery semantics as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Observer",
+      "Producer-Consumer",
+      "Iterator"
+    ],
+    "requirements": [
+      "publish(topic, message): appends to a topic; safe under many concurrent producers",
+      "Each consumer group sees EVERY message on a topic exactly once per group, in publish order",
+      "Consumers PULL: poll(topic, groupId, maxMessages) returns the next unread batch and advances the group's position; a slow group must not block producers or other groups",
+      "Per-topic retention is bounded (max N messages); oldest messages are dropped, and a lagging group finds out it missed data rather than silently skipping",
+      "Topics are created on first use"
+    ],
+    "clarifications": [
+      {
+        "question": "Push to subscribers or pull by consumers?",
+        "answer": "Pull — consumers poll with their group id. It's simpler and decouples consumer speed from the broker.",
+        "designImpact": "The broker stores position per group instead of managing subscriber threads/callbacks — the log-plus-offsets architecture follows from this answer."
+      },
+      {
+        "question": "If group A is slow, should the broker buffer separately for A?",
+        "answer": "No copies per group — one shared log per topic; each group just remembers how far it has read.",
+        "designImpact": "This kills the queue-per-subscriber design and forces the append-only log + per-group offset model (the Kafka insight)."
+      },
+      {
+        "question": "What happens when retention drops messages a lagging group hasn't read?",
+        "answer": "The group's next poll must surface the gap (e.g. a lag/loss indicator), then continue from the oldest retained message.",
+        "designImpact": "Offsets are absolute (monotonic per topic), so 'my offset < oldest retained offset' is detectable — array indices break the moment retention trims."
+      },
+      {
+        "question": "One consumer thread per group, or many?",
+        "answer": "Assume one poller per group for the core. Parallel consumers within a group (partitions) is a follow-up discussion.",
+        "designImpact": "No rebalancing protocol in the core; poll can advance the group offset without intra-group coordination."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination",
+      "correctness"
+    ],
+    "followUps": [
+      "Two threads poll for the SAME group simultaneously (misconfigured consumers). What does your offset update do — duplicates, gaps, or an error? Defend the choice.",
+      "Add partitions: a topic becomes K logs, publish routes by key hash, one consumer per partition per group. What ordering guarantee survives, and what did you give up?",
+      "Add blocking poll(timeoutMs) so idle consumers don't spin. Which condition variable appears and who signals it?",
+      "A group wants at-least-once with explicit ack instead of advance-on-poll. What state does the broker add, and what redelivery bug becomes possible?",
+      "Retention by count is crude. Sketch time-based retention — what changes about the 'lagging group' detection?"
+    ],
+    "referenceNotes": "ARCHITECTURE (the Kafka insight, in-process): per topic, ONE append-only log with a monotonic baseOffset + list of messages, NOT a queue per subscriber. Publish: lock topic, append, nextOffset++. If size > retention, drop from the front and advance baseOffset (a ring buffer / deque makes this O(1)). Per (topic, group): an offset — the next absolute offset this group will read. poll: read messages[offset - baseOffset ...] up to max, set group offset to last+1. Groups are independent rows in an offsets map; a slow group costs nothing but its own lag.\n\nWHY NOT QUEUE-PER-GROUP: fan-out copies every message G times, retention becomes per-copy, replay is impossible, and lag is invisible. The log+offset model gives replay (reset offset), cheap fan-out, and observable lag (nextOffset - groupOffset) — candidates who start with queue-copies should be steered by the 'no copies' clarification and judged on whether they arrive at the log.\n\nABSOLUTE vs ARRAY OFFSETS: offsets must be absolute (survive trimming). Group offset < baseOffset ⇒ messages were lost to retention: poll returns/flags the loss and resumes from baseOffset. Array indices silently re-map after a trim — the classic bug the hidden test fires by over-publishing a tiny-retention topic.\n\nLOCKING: per-topic lock (publishes append, polls read a range and update their group's offset). Readers copy out the batch under the lock (cheap references) — holding the lock during consumer processing would serialize the world. Per-topic granularity means hot topics don't block cold ones. Concurrent polls for the SAME group: last-writer-wins on the offset produces duplicates OR skips depending on interleaving — the defensible core answer is to serialize per (topic,group) (lock or reject concurrent polls); naming why both anomalies arise is the depth signal.\n\nPARTITIONS (follow-up): K logs per topic, hash(key)%K routing; ordering shrinks from per-topic to per-key; a group gains up to K parallel consumers; rebalancing appears (out of scope but name it).\n\nBLOCKING POLL: notEmpty condition per topic, signalled on publish — the bounded-blocking-queue discipline recurs.\n\nAll mutation under per-topic locks; offset arithmetic is where correctness lives — this problem is both coordination (poll/publish handoff) and correctness (offset races).",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "A queue per (topic, group) that publish fans out into; consumers pop their copy. Or one shared list with per-group array indices.",
+        "tradeoff": "Fan-out duplicates every message per group and destroys replay; per-copy retention multiplies memory; array indices silently corrupt positions the moment retention trims the front."
+      },
+      {
+        "level": "good",
+        "approach": "Append-only log per topic with absolute baseOffset/nextOffset, deque-based retention trim, per-(topic,group) absolute offsets, per-topic locks, lag/loss detection when groupOffset < baseOffset.",
+        "tradeoff": "Poll copies message references out under the lock (brief serialization per topic); one poller per group is assumed — concurrent same-group polls need explicit serialization or produce anomalies (stated)."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: partitioned topics with per-key ordering articulated, blocking poll via per-topic condition, ack-based at-least-once sketched with its redelivery window named, and per-(topic,group) poll serialization defended.",
+        "tradeoff": "Partitions trade global topic order for parallelism (per-key order survives); ack-mode adds in-flight tracking and duplicate delivery on crash-before-ack — the honest at-least-once price, stated upfront."
+      }
+    ],
+    "verificationTrace": "Topic T, retention 5. Groups: alpha, beta.\n1. publish m1..m3 (offsets 0,1,2). poll(T, alpha, 10) → [m1,m2,m3], alpha offset → 3. poll(T, alpha, 10) → [] (caught up). poll(T, beta, 2) → [m1,m2] (beta independent), beta → 2.\n2. publish m4..m8 → log holds offsets 3..7 after trim? No: retention 5 keeps offsets 3-7? Log had 0-2 plus 5 new = 8 total → trim to last 5 → baseOffset 3, messages m4..m8.\n3. poll(T, beta, 10): beta offset 2 < baseOffset 3 → LOSS flagged (missed m3), resume at 3 → [m4..m8], beta → 8. Absolute offsets made the gap detectable; array indices would have silently returned wrong messages.\n4. Concurrent stress (hidden): 4 producers × 2000 messages into one topic, two groups each polled by one thread — each group receives every retained message exactly once, in offset order, with no duplicates across repeated polls; a topic-creation race (two publishers, new topic) converges on one log.\n5. Slow beta stalls 2s — alpha's polls and all publishes proceed unimpeded (per-group independence).",
+    "starterCode": {
+      "java": "import java.util.*;\n\n/** A polled batch: messages in order, plus whether retention dropped unread ones. */\nclass PollResult {\n    final List<String> messages;\n    final boolean lostMessages;\n    PollResult(List<String> messages, boolean lostMessages) {\n        this.messages = messages;\n        this.lostMessages = lostMessages;\n    }\n}\n\n/**\n * In-process pub-sub broker: append-only log per topic, absolute offsets per\n * consumer group, bounded retention. Topics are created on first use.\n */\nclass MessageBroker {\n\n    /** @param retentionPerTopic max messages kept per topic (oldest dropped) */\n    MessageBroker(int retentionPerTopic) {\n        // TODO\n    }\n\n    void publish(String topic, String message) {\n        // TODO\n    }\n\n    /**\n     * Next unread batch for this group (publish order), advancing its offset.\n     * lostMessages is true when retention dropped messages the group never saw.\n     */\n    PollResult poll(String topic, String groupId, int maxMessages) {\n        // TODO\n        return new PollResult(new ArrayList<>(), false);\n    }\n\n    /** Messages this group has not yet read (lag). */\n    long lag(String topic, String groupId) {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"In-process pub-sub broker: append-only log per topic, absolute offsets per\nconsumer group, bounded retention. Topics are created on first use.\n\"\"\"\nimport threading\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass PollResult:\n    \"\"\"messages in publish order; lost_messages True when retention dropped unread ones.\"\"\"\n    messages: list = field(default_factory=list)\n    lost_messages: bool = False\n\n\nclass MessageBroker:\n    def __init__(self, retention_per_topic: int):\n        # TODO\n        pass\n\n    def publish(self, topic: str, message: str) -> None:\n        # TODO\n        pass\n\n    def poll(self, topic: str, group_id: str, max_messages: int) -> PollResult:\n        \"\"\"Next unread batch for this group (publish order), advancing its offset.\"\"\"\n        # TODO\n        return PollResult()\n\n    def lag(self, topic: str, group_id: str) -> int:\n        \"\"\"Messages this group has not yet read.\"\"\"\n        # TODO\n        return 0\n"
+    }
+  },
+  {
+    "id": "striped-hashmap",
+    "title": "Thread-Safe HashMap (Lock Striping)",
+    "description": "A concurrent hash map without a global lock: stripe the buckets, get the memory-visibility story right, and design resize.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Google",
+      "Amazon",
+      "Databricks",
+      "Adobe"
+    ],
+    "type": "lld",
+    "timeMinutes": 50,
+    "statement": "Build a thread-safe hash map — without wrapping every method in one big lock, and without using ConcurrentHashMap.\n\nget, put, remove, and computeIfAbsent, correct under heavy concurrent mixed access.\n\nWe'll pin down the scaling and resize expectations as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Monitor"
+    ],
+    "requirements": [
+      "get(key), put(key, value), remove(key), size() — correct under concurrent mixed access",
+      "No single global lock: threads touching different regions of the map must be able to proceed in parallel (lock striping)",
+      "computeIfAbsent(key, fn): fn runs at most once per missing key even when many threads race it",
+      "Resize is at minimum DESIGNED (walk through it); implementing it is a bonus",
+      "No ConcurrentHashMap / collections.concurrent — plain arrays/lists/locks"
+    ],
+    "clarifications": [
+      {
+        "question": "How many locks should 'striping' mean?",
+        "answer": "A fixed pool (e.g. 16) where stripe = hash % lockCount is fine — it does NOT need to be one lock per bucket.",
+        "designImpact": "Decouples lock count from bucket count, which is exactly what makes resize designable (locks are stable while buckets grow)."
+      },
+      {
+        "question": "Does size() need to be exact?",
+        "answer": "It may be approximate under concurrent mutation, but must be exact when the map is quiescent.",
+        "designImpact": "Per-stripe counters summed on read (or one AtomicInteger) — no global lock for a counter; 'exact-when-quiet' is the testable contract."
+      },
+      {
+        "question": "Can computeIfAbsent's fn be slow or call back into the map?",
+        "answer": "Assume slow, yes; re-entrant, no — document that re-entrancy into the same stripe deadlocks.",
+        "designImpact": "fn runs while holding the stripe lock (simple, at-most-once) — naming the held-lock hazard and the re-entrancy caveat is part of the contract."
+      },
+      {
+        "question": "What load factor triggers resize, and does resize block everything?",
+        "answer": "0.75 is fine. Design for blocking only the affected data — a full-map freeze is the naive baseline, say what beats it.",
+        "designImpact": "Acquire-all-stripes resize is the acceptable answer; per-stripe incremental migration is the advanced one."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness"
+    ],
+    "followUps": [
+      "Your get() takes the stripe lock. What EXACTLY breaks if it doesn't — walk me through the memory-visibility bug, not just 'races'.",
+      "Resize: you must acquire all 16 stripe locks. In what order, and what happens if another thread acquires them in a different order?",
+      "computeIfAbsent holds the stripe lock while fn runs for 2 seconds. What's the blast radius, and how does ConcurrentHashMap's per-bin approach shrink it?",
+      "Two threads put different keys that hash to the same stripe. One should not corrupt the other's chain — show the linked-list surgery that goes wrong without the lock.",
+      "Sketch a lock-free read path: what do you make immutable or volatile, and what does put have to do differently to publish safely?"
+    ],
+    "referenceNotes": "STRUCTURE: bucket array of chains (linked nodes or per-bucket lists), a FIXED array of L locks (L=16), stripe = spread(hash) % L; every bucket maps to exactly one stripe (bucketIndex % L). get/put/remove: lock stripe, walk/mutate the chain, unlock. Per-stripe size counters summed for size() — exact when quiescent, cheap always.\n\nMEMORY VISIBILITY (the follow-up that separates levels): locking get() is not just about atomicity — without acquiring the SAME lock the writer released, the Java/C++ memory model gives NO happens-before edge, so a reader may see a stale chain or a half-constructed node (value field null, next pointer garbage). 'The GIL saves you in Python; nothing saves you in Java.' A candidate who says get can be lock-free 'because reads are atomic' without introducing volatile/immutability has the classic misconception — probe it.\n\nLOCK-FREE READS (great tier): make nodes immutable (final key/value/next — copy-on-write chains) or volatile-publish the bucket heads; put replaces the chain head atomically. Reads then need no lock and are always consistent-if-slightly-stale. This is CHM's actual design lineage.\n\nRESIZE: naive = acquire ALL stripe locks IN A FIXED ORDER (index ascending — any two threads acquiring multiple stripes must use the same order or deadlock: A holds 3 wants 7, B holds 7 wants 3), rebuild buckets, release. Because lock count is decoupled from bucket count, stripe mapping stays valid after growth. Incremental migration (resize one stripe's buckets at a time) avoids the full pause but doubles lookup logic during migration (check old + new) — design-level answer is enough.\n\ncomputeIfAbsent: check-lock-recheck inside the stripe lock, run fn while holding it → at-most-once guaranteed; blast radius = every key on that stripe stalls behind a slow fn (1/16 of the map) — CHM locks a single bin, shrinking the radius to one bucket. The re-entrancy deadlock (fn touching the same stripe) must be documented, matching CHM's own contract.\n\nCHAIN SURGERY RACE: two unsynchronized puts appending to the same chain both read the same tail, both link their node → one node lost (last-write-wins on tail.next). The hidden stress fires exactly this: N threads, small key space, then verifies every acknowledged put is readable.\n\nJUDGE CAVEAT (Python only): the GIL makes dict/list ops atomic, so Python passes prove little here — the Java run and the visibility discussion carry the evaluation.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "synchronized on the whole map for every method (Collections.synchronizedMap by hand), or striped writes but bare unlocked reads 'because reads don't mutate'.",
+        "tradeoff": "The global lock serializes all threads (works, zero parallelism — explicitly ruled out); unlocked reads without a publication discipline are a memory-model bug that no amount of testing reliably exposes."
+      },
+      {
+        "level": "good",
+        "approach": "16 fixed stripe locks over a bucket array, all four ops under the owning stripe lock, per-stripe counters for size, computeIfAbsent check-recheck under the stripe lock, resize by acquiring all stripes in index order.",
+        "tradeoff": "Parallelism capped at 16 concurrent writers; a slow computeIfAbsent stalls its whole stripe; resize stops the world briefly — each named and accepted at this tier."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: lock-free reads via immutable nodes/volatile heads with the happens-before argument made precisely, incremental per-stripe resize sketched, and the CHM comparison (per-bin locking, CAS on empty bins) situating the design.",
+        "tradeoff": "Copy-on-write chains make writes O(chain) in allocation and briefly serve stale reads (consistent-but-old is the contract); migration-in-progress doubles read logic — complexity spent only where read throughput justifies it."
+      }
+    ],
+    "verificationTrace": "L=4 stripes for the trace.\n1. put(k1,v1) → stripe 2 locked, chain updated, counter[2]=1. get(k1) → stripe 2 → v1 (happens-before via the same lock).\n2. put(k2) stripe 0 and put(k3) stripe 2 concurrently: k2 proceeds in parallel with k3? k3 waits only if same stripe — different stripes never contend (the parallelism the hidden test measures indirectly via throughput under disjoint keys).\n3. Chain race (hidden stress): 8 threads put/remove/get over 64 keys (forcing shared stripes) for 2s → afterwards, quiescent: every key last-acknowledged-put maps to its value, size() equals a sequential count of reachable entries — no lost nodes from torn chain surgery.\n4. computeIfAbsent race: 8 threads computeIfAbsent(k9, fn) with fn counting invocations and sleeping 100ms → fn ran EXACTLY once, all 8 got the same value.\n5. Resize walk-through (design): all 4 stripes acquired in order 0→3 (deadlock-free by total order), buckets doubled, entries rehashed, stripes released; a concurrent put blocks at its stripe and proceeds against the new table.",
+    "starterCode": {
+      "java": "import java.util.*;\nimport java.util.function.Function;\n\n/**\n * Thread-safe hash map via lock striping — no global lock, no ConcurrentHashMap.\n * A fixed pool of stripe locks guards a growable bucket array. computeIfAbsent\n * must invoke the mapping function at most once per missing key.\n */\nclass StripedHashMap<K, V> {\n\n    StripedHashMap(int initialCapacity, int stripeCount) {\n        // TODO\n    }\n\n    V get(K key) {\n        // TODO\n        return null;\n    }\n\n    void put(K key, V value) {\n        // TODO\n    }\n\n    V remove(K key) {\n        // TODO\n        return null;\n    }\n\n    /** fn runs at most once per missing key, even under races. */\n    V computeIfAbsent(K key, Function<K, V> fn) {\n        // TODO\n        return null;\n    }\n\n    /** Approximate under concurrency; exact when quiescent. */\n    int size() {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"Thread-safe hash map via lock striping — no global lock. A fixed pool of\nstripe locks guards a growable bucket array. compute_if_absent must invoke the\nmapping function at most once per missing key.\n\nNote: CPython's GIL would mask most races here — write it as if the GIL did\nnot exist; the lock discipline is what's being evaluated.\n\"\"\"\nimport threading\nfrom typing import Callable, Optional\n\n\nclass StripedHashMap:\n    def __init__(self, initial_capacity: int = 16, stripe_count: int = 16):\n        # TODO\n        pass\n\n    def get(self, key) -> Optional[object]:\n        # TODO\n        return None\n\n    def put(self, key, value) -> None:\n        # TODO\n        pass\n\n    def remove(self, key) -> Optional[object]:\n        # TODO\n        return None\n\n    def compute_if_absent(self, key, fn: Callable) -> object:\n        \"\"\"fn runs at most once per missing key, even under races.\"\"\"\n        # TODO\n        return None\n\n    def size(self) -> int:\n        \"\"\"Approximate under concurrency; exact when quiescent.\"\"\"\n        # TODO\n        return 0\n"
+    }
+  },
+  {
+    "id": "ticket-dispenser",
+    "title": "Concurrent Ticket Dispenser",
+    "description": "Unique, monotonically increasing IDs under concurrency — the smallest possible CAS problem, plus batch reservation.",
+    "category": "Concurrency",
+    "difficulty": "Easy",
+    "companies": [
+      "Amazon",
+      "Zepto",
+      "Meesho"
+    ],
+    "type": "lld",
+    "timeMinutes": 20,
+    "statement": "Design a ticket dispenser.\n\nMany threads request ticket numbers concurrently. No two callers may ever receive the same number.\n\nWe'll pin down ordering and batching as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Monitor"
+    ],
+    "requirements": [
+      "next() returns a unique, monotonically increasing number — no duplicates under any interleaving",
+      "reserveBatch(n) atomically claims n CONSECUTIVE numbers and returns the first (no other caller gets any of them)",
+      "No blocking beyond the primitive itself — next() is a few nanoseconds, not a queue",
+      "issued() reports how many tickets have been handed out"
+    ],
+    "clarifications": [
+      {
+        "question": "Are gaps acceptable — e.g. if a caller reserves a batch and crashes?",
+        "answer": "Yes. Uniqueness and monotonicity matter; density does not.",
+        "designImpact": "No reclamation/bookkeeping of unused numbers — a fetch-and-add counter is sufficient, which is the whole point."
+      },
+      {
+        "question": "Do numbers need to be globally ordered with respect to call time?",
+        "answer": "No — if two calls race, either order of their numbers is fine. Each caller's own numbers must increase.",
+        "designImpact": "No fairness/sequencing machinery; a lock-free atomic counter satisfies the contract."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness"
+    ],
+    "followUps": [
+      "You used a lock. Replace it with an atomic fetch-and-add and explain what the CPU actually does that makes it safe.",
+      "reserveBatch(1000) with fetch-and-add: show the one-line implementation and why consecutive-ness survives races.",
+      "Now IDs must be unique across 10 machines with no coordination per call. Sketch the snowflake layout — which bits go where and what clock problem appears?"
+    ],
+    "referenceNotes": "This is the minimal read-modify-write problem: counter++ is three operations (load, add, store), and two racing threads both loading 41 both return 42 — the duplicate the hidden stress test hunts with N threads × M draws checking global uniqueness.\n\nSOLUTIONS in ascending elegance: (1) synchronized next() — correct, the lock costs more than the work it guards; (2) AtomicLong.getAndIncrement / itertools-style counter under a lock in Python — fetch-and-add is a single uninterruptible CPU instruction (LOCK XADD on x86): the hardware serializes the read-modify-write, no mutex needed; (3) reserveBatch(n) = getAndAdd(n) — ONE atomic instruction claims [start, start+n): consecutive-ness is free because the addition is indivisible; racing batches simply get disjoint ranges. A candidate implementing batch as a loop of next() calls gets unique but NON-consecutive numbers — the batch test checks consecutiveness precisely to catch this.\n\nCAS vs FETCH-AND-ADD: a CAS retry loop (read v, CAS(v, v+1), retry on failure) is the general pattern for arbitrary transforms; fetch-and-add is the specialized, wait-free instruction for increments — knowing that getAndIncrement is NOT a CAS loop internally on x86 is a nice depth marker, but not required at this level.\n\nDISTRIBUTED FOLLOW-UP (snowflake): 64 bits = timestamp(41) | machineId(10) | sequence(12): uniqueness from machineId partitioning, ordering roughly from the timestamp, per-machine sequence for same-millisecond bursts. The clock problem: a machine whose clock moves backwards can re-issue — mitigations: refuse to issue until the clock catches up, or track lastTimestamp and spin. Gap-tolerance from the first clarification is what makes all of this workable.\n\nThread-safety content: the atomicity of read-modify-write and nothing else — this is deliberately the track's on-ramp problem.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "A plain long/int incremented without synchronization; batch reservation as a loop of unsynchronized increments.",
+        "tradeoff": "Duplicate tickets under any real concurrency (load/add/store interleaving); batches interleave with other callers so 'consecutive' silently breaks."
+      },
+      {
+        "level": "good",
+        "approach": "AtomicLong (or a counter guarded by one lock in Python): next() = getAndIncrement(), reserveBatch(n) = getAndAdd(n).",
+        "tradeoff": "Fully correct and essentially free; a lock-based version is equally correct but pays contention for an operation the hardware can do in one instruction."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: explains fetch-and-add at the instruction level, contrasts it with a CAS retry loop, and sketches the snowflake bit layout with the backwards-clock hazard for the distributed follow-up.",
+        "tradeoff": "Snowflake ties uniqueness to clock discipline and machine-id assignment — operational complexity that in-process counters never had; stated as the price of coordination-free distribution."
+      }
+    ],
+    "verificationTrace": "1. Sequential: next() → 1, next() → 2, reserveBatch(3) → returns 3 (claims 3,4,5), next() → 6. issued() → 6.\n2. Race (hidden stress): 8 threads × 10k next() calls → exactly 80k distinct values with no duplicates (the load-add-store race would show hundreds of collisions), and each individual thread's received sequence is strictly increasing.\n3. Batch race: 4 threads reserveBatch(100) concurrently → four DISJOINT consecutive ranges (e.g. [80001-80100], [80101-80200], …) — a loop-of-next implementation yields interleaved, non-consecutive claims and fails.\n4. issued() after quiescence equals total draws (80k + 400).",
+    "starterCode": {
+      "java": "/**\n * Concurrency-safe ticket dispenser. No two callers ever receive the same\n * number; reserveBatch claims n CONSECUTIVE numbers atomically. Gaps from\n * abandoned batches are acceptable.\n */\nclass TicketDispenser {\n\n    /** @return the next unique ticket number (starting from 1) */\n    long next() {\n        // TODO\n        return 0;\n    }\n\n    /**\n     * Atomically claim n consecutive numbers.\n     * @return the first number of the claimed range\n     */\n    long reserveBatch(int n) {\n        // TODO\n        return 0;\n    }\n\n    /** Total tickets handed out so far. */\n    long issued() {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"Concurrency-safe ticket dispenser. No two callers ever receive the same\nnumber; reserve_batch claims n CONSECUTIVE numbers atomically. Gaps from\nabandoned batches are acceptable.\n\"\"\"\nimport threading\n\n\nclass TicketDispenser:\n    def __init__(self):\n        # TODO\n        pass\n\n    def next(self) -> int:\n        \"\"\"Return the next unique ticket number (starting from 1).\"\"\"\n        # TODO\n        return 0\n\n    def reserve_batch(self, n: int) -> int:\n        \"\"\"Atomically claim n consecutive numbers; return the first.\"\"\"\n        # TODO\n        return 0\n\n    def issued(self) -> int:\n        \"\"\"Total tickets handed out so far.\"\"\"\n        # TODO\n        return 0\n"
+    }
+  },
+  {
+    "id": "concurrent-web-crawler",
+    "title": "Concurrent Web Crawler",
+    "description": "K workers crawl from a seed with shared dedupe, per-host politeness, and the hard part nobody sees coming: knowing when you're done.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Google",
+      "Anthropic",
+      "Databricks",
+      "Amazon"
+    ],
+    "type": "lld",
+    "timeMinutes": 50,
+    "statement": "Design a multithreaded web crawler.\n\nStarting from a seed URL, fetch pages with a fixed pool of worker threads, follow links, and stop when there's nothing left to crawl. A fetcher client is provided.\n\nWe'll pin down scope and politeness as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Producer-Consumer",
+      "Monitor"
+    ],
+    "requirements": [
+      "crawl(seedUrl) fetches the seed and every reachable URL, using exactly K worker threads",
+      "Each URL is fetched AT MOST once, no matter how many pages link to it",
+      "Politeness: at least P milliseconds between consecutive requests to the same host",
+      "The crawl TERMINATES: workers detect global completion (frontier empty AND nothing in flight) and exit — not 'queue looked empty for a moment'",
+      "A page cap bounds the crawl; fetch failures are recorded, not retried, and never wedge the crawl"
+    ],
+    "clarifications": [
+      {
+        "question": "Do we respect robots.txt and handle redirects?",
+        "answer": "Out of scope — the provided fetcher returns a list of linked URLs or throws on failure.",
+        "designImpact": "No parsing/protocol layer; the design surface is frontier + dedupe + politeness + termination."
+      },
+      {
+        "question": "Is the crawl bounded to one domain?",
+        "answer": "Multiple hosts appear. Politeness is per-host — crawling host A must not slow host B.",
+        "designImpact": "A per-host earliest-next-fetch map, not one global delay — and a worker holding a not-yet-due URL must not just sleep on it (that idles a scarce worker)."
+      },
+      {
+        "question": "A worker sees the frontier empty. Can it exit?",
+        "answer": "Only if no other worker is still fetching — an in-flight fetch may discover 50 new links.",
+        "designImpact": "This is the termination-detection crux: an in-flight counter (or equivalent) must gate shutdown, and the last finisher must wake the sleepers."
+      },
+      {
+        "question": "What marks a URL as 'seen' — when discovered or when fetched?",
+        "answer": "Your choice, but the same URL must never be fetched twice — make the check-and-mark atomic.",
+        "designImpact": "Mark-at-discovery (add to visited when enqueuing) makes the dedupe a single atomic set-add and keeps the frontier duplicate-free; mark-at-fetch needs a second race guard."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination",
+      "scarcity"
+    ],
+    "followUps": [
+      "Prove your termination is correct: construct the interleaving where 'exit when the queue is empty' kills the crawl early, then show why your in-flight counter closes it.",
+      "A worker pops a URL whose host isn't due for 800ms. Sleeping wastes the worker. Redesign so no worker ever sleeps on politeness.",
+      "Add retry-with-backoff for failed fetches. What does a retried URL do to your termination condition and your visited set?",
+      "Prioritize the frontier (BFS depth, or PageRank-ish score). Which structure replaces the queue, and does FIFO fairness matter here?",
+      "Scale to 10 machines: what does the frontier become, and where does per-host politeness live now that hosts are crawled from many places?"
+    ],
+    "referenceNotes": "COMPONENTS: visited — a concurrent set where add() is the atomic claim (mark-at-discovery: only the thread whose add succeeded may enqueue, making dedupe one atomic op); frontier — a blocking queue of URLs; inFlight — an atomic counter incremented BEFORE enqueueing work exists... precisely: the invariant is inFlight counts URLs enqueued-but-not-fully-processed; a worker takes a URL (still counted), fetches, enqueues discovered children (each incrementing), THEN decrements for its own URL. Crawl is complete when inFlight == 0 — the frontier being empty is NOT sufficient (the interleaving: queue empty, worker W still fetching, W is about to add 50 links; workers that exited on 'empty queue' orphan the crawl).\n\nTERMINATION MECHANICS: when a worker's decrement takes inFlight to 0, it wakes all workers (poison pills into the frontier, or a closed flag + notifyAll on the queue's condition) so blocked take() calls return and threads exit. This is the same drain-and-release discipline as the blocking queue's shutdown, composed at a higher level — candidates who hand-wave 'workers exit when done' must be pushed to construct the counter.\n\nPOLITENESS WITHOUT SLEEPING WORKERS: naive = worker sleeps until host due (a K-worker pool degenerates when popular hosts dominate). Better: per-host nextAllowedTime map (atomic per-entry update: reserve the slot by CAS/lock — two workers must not both claim the same window); a not-yet-due URL is RE-ENQUEUED (with care: it's still in flight, no re-add to visited) or parked in a per-host delay structure — reusing the job-scheduler heap idea. The re-enqueue must not busy-cycle: attach the due time and let the frontier be deadline-aware, or push to a small delay heap serviced by the dispatcher. Any coherent version scores; sleeping-with-a-held-worker is named as the anti-pattern.\n\nFAILURES: catch, record, decrement inFlight exactly once (try/finally — a fetch exception that skips the decrement wedges termination forever; the hidden test includes a throwing fetcher to fire exactly this).\n\nPAGE CAP: an atomic budget decremented at claim time; hitting zero stops NEW enqueues while in-flight work drains.\n\nDISTRIBUTED (follow-up): frontier shards by hash(host) so one machine owns each host's politeness — locality of the constraint is the insight.\n\nThread-safety surface: atomic set-add dedupe, the in-flight counter protocol (increment-before-visible, decrement-in-finally), per-host time-slot claims, and clean pool shutdown.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Shared unsynchronized visited set; workers exit when the queue is momentarily empty; politeness via Thread.sleep on the worker holding the URL; fetch exceptions unhandled.",
+        "tradeoff": "Double-fetches from the dedupe race; crawls silently die early (the empty-queue interleaving) or hang forever (missed decrement on exception); popular hosts idle the whole pool."
+      },
+      {
+        "level": "good",
+        "approach": "Atomic add-to-visited as the claim, blocking frontier, inFlight counter with decrement in finally, completion at zero wakes workers via poison pills/closed flag, per-host nextAllowed map with re-enqueue of not-due URLs, page-cap budget.",
+        "tradeoff": "Re-enqueued not-due URLs cause some frontier churn (bounded, but real); per-host map grows with distinct hosts and needs the same idle-eviction thinking as the rate limiter — accepted and stated."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: the early-exit interleaving constructed unprompted as the justification, a deadline-aware frontier (delay heap per host) so nothing churns or sleeps, retry-with-backoff integrated without breaking the in-flight invariant, and the host-sharded distributed sketch.",
+        "tradeoff": "The deadline-aware frontier is a second coordination structure whose interaction with termination must be re-argued (parked URLs still count as in flight); retries extend crawl tail latency by design — both articulated as costs."
+      }
+    ],
+    "verificationTrace": "K=3 workers, politeness 100ms/host, seed a.com/1.\n1. Seed: visited={a1}, inFlight=1, frontier=[a1]. W1 takes a1, fetches → links a.com/2, b.com/1. Both pass visited.add → enqueue both (inFlight 1→3), then decrement for a1 (→2).\n2. W2 takes a2: host a.com fetched 5ms ago → not due → re-enqueued with dueTime (inFlight unchanged). W2 takes b1 instead → fetches in parallel (different host — politeness is per-host).\n3. Termination race (the crux, in the hidden test): frontier goes empty while W3 still fetching b1 → W1's take() blocks rather than exiting; b1 yields b.com/2 → enqueued → W1 wakes and processes it. Only when the LAST decrement hits inFlight==0 do poison pills release all three workers.\n4. Failure: fetch(a2) throws → recorded, finally-decrement runs → no wedge.\n5. Hidden assertions: every reachable URL fetched exactly once (fetcher counts invocations per URL), consecutive fetches to the same host ≥100ms apart, crawl of a 200-node synthetic graph completes with all workers exited inside the watchdog.",
+    "starterCode": {
+      "java": "import java.util.*;\n\n/** Provided fetcher: returns linked URLs, or throws on failure. Thread-safe. */\ninterface Fetcher {\n    List<String> fetch(String url) throws Exception;\n}\n\n/**\n * Multithreaded crawler: K workers, at-most-once fetch per URL, >= politenessMs\n * between requests to the same host, and correct termination (frontier empty\n * AND nothing in flight). crawl() blocks until the crawl completes.\n */\nclass WebCrawler {\n\n    WebCrawler(Fetcher fetcher, int workers, long politenessMs, int maxPages) {\n        // TODO\n    }\n\n    /** @return every URL successfully fetched */\n    Set<String> crawl(String seedUrl) throws InterruptedException {\n        // TODO\n        return new HashSet<>();\n    }\n}\n",
+      "python": "\"\"\"Multithreaded crawler: K workers, at-most-once fetch per URL, >= politeness_ms\nbetween requests to the same host, and correct termination (frontier empty AND\nnothing in flight). crawl() blocks until the crawl completes.\n\nfetcher(url) returns a list of linked URLs, or raises on failure. Thread-safe.\n\"\"\"\nimport threading\nfrom typing import Callable\n\n\nclass WebCrawler:\n    def __init__(self, fetcher: Callable[[str], list], workers: int, politeness_ms: int, max_pages: int):\n        # TODO\n        pass\n\n    def crawl(self, seed_url: str) -> set:\n        \"\"\"Return every URL successfully fetched.\"\"\"\n        # TODO\n        return set()\n"
+    }
+  },
+  {
+    "id": "concurrent-elevator-dispatch",
+    "title": "Concurrent Elevator Dispatch",
+    "description": "N elevators, concurrent hall calls, a pluggable assignment strategy, and consistent state reads — the classic LLD problem under real concurrency.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Uber",
+      "Amazon",
+      "Flipkart",
+      "Salesforce"
+    ],
+    "type": "lld",
+    "timeMinutes": 55,
+    "statement": "Design the dispatch system for a bank of elevators.\n\nHall calls (floor + direction) arrive concurrently from every floor. Each elevator runs independently. The dispatcher assigns calls; no request may ever be lost.\n\nMovement is tick-driven for determinism: tick() advances every elevator one step. We'll pin down strategy and consistency as we go — your code runs against hidden multithreaded tests.",
+    "patterns": [
+      "Strategy",
+      "State",
+      "Monitor",
+      "Observer"
+    ],
+    "requirements": [
+      "requestElevator(floor, direction) may be called from many threads at once; every request is eventually served (none lost, none duplicated)",
+      "N elevators each maintain their own state (floor, direction, stop set) — an elevator serves stops in sweep order (SCAN/LOOK), not FIFO",
+      "The assignment strategy is pluggable (nearest-available first; others swappable without touching elevator or dispatcher internals)",
+      "tick() advances all elevators one floor-step deterministically; getStatus() returns a CONSISTENT snapshot of every elevator (no torn reads mid-tick)",
+      "An elevator taken out of service hands its unserved stops back for reassignment"
+    ],
+    "clarifications": [
+      {
+        "question": "Are elevators real threads, or driven by tick()?",
+        "answer": "Tick-driven — a test (or clock thread) calls tick(). Requests still arrive from arbitrary threads between ticks.",
+        "designImpact": "Determinism for testing; the concurrency is between concurrent requestElevator calls and the tick/getStatus path, not free-running elevator threads."
+      },
+      {
+        "question": "What does 'nearest available' mean when all elevators are busy?",
+        "answer": "Assign to the elevator with the lowest marginal cost (e.g. fewest extra floors given its current sweep). Any reasonable justified cost works.",
+        "designImpact": "Strategy needs a read-consistent view of elevator states to score them — which surfaces the snapshot problem the getStatus requirement makes explicit."
+      },
+      {
+        "question": "Can a request be reassigned after initial dispatch?",
+        "answer": "Only when its elevator goes out of service. Otherwise assignments are sticky.",
+        "designImpact": "No continuous rebalancing loop; the out-of-service path is the one reassignment flow and must not lose or double-assign stops."
+      },
+      {
+        "question": "Capacity and door timing?",
+        "answer": "Out of scope. A stop is served the tick the elevator reaches that floor.",
+        "designImpact": "No passenger modeling; the stop set + sweep order is the whole per-elevator state machine."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness",
+      "coordination"
+    ],
+    "followUps": [
+      "Two threads request floor 5 UP at the same instant. Walk through your dedupe/assignment path — one stop or two, and why is that the right answer?",
+      "getStatus() runs while tick() is mid-loop through the elevators. Show how a torn read happens and how your locking (or snapshotting) prevents it.",
+      "Swap nearest-available for a strategy that minimizes worst-case wait (serve the longest-waiting call first). What interface did that require, and what state does the strategy now need?",
+      "Elevator 2 breaks mid-sweep with 4 pending stops. Trace the reassignment — what lock ordering issue appears between the dying elevator and the dispatcher?",
+      "Up-peak morning traffic: everyone travels lobby→up. Why does nearest-available degenerate, and what policy fixes it?"
+    ],
+    "referenceNotes": "ENTITIES: HallCall (floor, direction — a value); Elevator (id, currentFloor, direction, TreeSet/sorted stop set, inService flag) with its own lock guarding its state; Dispatcher (owns elevators, pending-call registry, and the Strategy); AssignmentStrategy (interface: pick(call, List<ElevatorView>) → elevatorId — fed immutable snapshot VIEWS, not live elevators, so strategies can't mutate or race elevator internals — this is the clean seam the pluggability requirement is really testing); tick() and getStatus() on the Dispatcher.\n\nSWEEP ORDER (LOOK): an elevator going UP serves stops ≥ current floor in ascending order, then reverses for the down set — a sorted set per direction (or one TreeSet with ceiling/floor queries) makes 'next stop' O(log n). FIFO stop service is the classic wrong model (elevator oscillates) and the interviewer should probe it if the candidate reaches for a queue.\n\nCONCURRENCY MODEL: requestElevator (any thread) — dispatcher lock to consult strategy over snapshots + record assignment, then the target elevator's lock to add the stop. tick() — for each elevator: take its lock, advance one step, serve stop if arrived. getStatus() — the torn-read case: without care it reads elevator 1 pre-tick and elevator 3 post-tick. Options: (a) a global tick lock (getStatus and tick mutually exclusive — simple, correct, coarse); (b) per-elevator locks + getStatus acquires all in ID ORDER (same total order as any multi-elevator path → no deadlock); (c) elevators publish immutable state snapshots each tick (read path lock-free). (b)/(c) are the depth answers; lock ORDERING is the discussable hazard: out-of-service reassignment holds elevator lock then wants dispatcher lock, while requestElevator holds dispatcher then elevator — a classic ABBA deadlock unless the reassignment path releases the elevator lock first (drain stops into a local list, release, THEN re-dispatch) — this exact trap is follow-up 4.\n\nDEDUPE: two identical hall calls = ONE stop (a floor's UP button pressed twice) — the pending-call registry keyed (floor, direction) with atomic putIfAbsent decides; both callers' requests are 'served' by the same stop. The hidden test fires simultaneous duplicate calls and counts stops.\n\nOUT-OF-SERVICE: mark, drain stop set under the elevator lock into a local list, release, re-dispatch each through the normal path (dedupe protects against re-adding a floor another elevator now covers).\n\nUP-PEAK (follow-up): nearest-available parks everything at the lobby storm — zoning/round-trip batching is the policy answer; strategy pluggability is what makes it a config change.\n\nThread-safety surface: per-elevator locks, dispatcher registry atomicity, lock ordering on the reassignment path, snapshot consistency for reads.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "One global synchronized block around everything including strategy scoring and tick; stops in FIFO queues per elevator; status read without any lock.",
+        "tradeoff": "Global lock works but serializes requests against ticks (and hides every design question); FIFO stops make elevators oscillate pathologically; unlocked status reads tear."
+      },
+      {
+        "level": "good",
+        "approach": "Per-elevator locks + a dispatcher lock, sorted stop sets with LOOK sweep, strategy fed immutable elevator views, (floor,direction) putIfAbsent dedupe, getStatus via ordered acquisition of all elevator locks, out-of-service drain-release-redispatch.",
+        "tradeoff": "Ordered multi-lock acquisition in getStatus is O(N) locks held briefly (fine for elevator-scale N); sticky assignment can leave a call on a slower elevator than a later-freed one — accepted per the no-rebalancing scope."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: per-tick immutable state snapshots making reads lock-free, the ABBA deadlock on the reassignment path identified and dissolved by lock-release-before-redispatch, and the up-peak degeneration of nearest-available with a zoning policy sketch.",
+        "tradeoff": "Snapshot publication doubles state writes per tick (write-through to an atomic reference) for read scalability elevators rarely need — flagged as justified only if status is polled hot; zoning trades average wait for worst-case fairness."
+      }
+    ],
+    "verificationTrace": "2 elevators, 10 floors. E1 at floor 0 idle, E2 at floor 9 idle.\n1. requestElevator(3, UP) → strategy snapshots: E1 cost 3, E2 cost 6 → E1 assigned, stop set {3}, direction UP.\n2. Duplicate race (hidden): two threads request (3, UP) simultaneously → registry putIfAbsent lets exactly one create the stop; total stops for (3,UP) == 1.\n3. requestElevator(7, DOWN) → E2 (cost 2) gets it. tick()×3 → E1 reaches 3, serves it (stop removed, registry cleared); E2 at 7 serving DOWN call.\n4. Sweep order: E1 now gets stops {5, 2} while at 3 going UP → serves 5 first (sweep), then reverses for 2 — not FIFO insertion order. Hidden test asserts served-floor sequence matches LOOK.\n5. getStatus() during a concurrent tick → every elevator's (floor, direction) pair is from the SAME tick boundary (no elevator appears to teleport two floors relative to another).\n6. E2 outOfService with stops {4} → drained, re-dispatched → E1 absorbs 4 into its sweep; nothing lost (hidden test counts served == requested at crawl end).",
+    "starterCode": {
+      "java": "import java.util.*;\n\nenum Direction { UP, DOWN }\n\n/** Immutable view of one elevator, for strategies and status. */\nclass ElevatorView {\n    final int id;\n    final int floor;\n    final Direction direction; // null when idle\n    final SortedSet<Integer> stops;\n    ElevatorView(int id, int floor, Direction direction, SortedSet<Integer> stops) {\n        this.id = id; this.floor = floor; this.direction = direction; this.stops = stops;\n    }\n}\n\ninterface AssignmentStrategy {\n    /** Pick which elevator serves the call. Views are consistent snapshots. */\n    int pick(int floor, Direction direction, List<ElevatorView> elevators);\n}\n\n/**\n * Dispatch for N tick-driven elevators. requestElevator is called from many\n * threads; tick() advances every elevator one floor-step; getStatus() must be\n * a consistent snapshot. Duplicate (floor, direction) calls collapse to one stop.\n */\nclass ElevatorSystem {\n\n    ElevatorSystem(int elevatorCount, int floors, AssignmentStrategy strategy) {\n        // TODO\n    }\n\n    void requestElevator(int floor, Direction direction) {\n        // TODO\n    }\n\n    /** Advance every in-service elevator one step; serve stops on arrival. */\n    void tick() {\n        // TODO\n    }\n\n    List<ElevatorView> getStatus() {\n        // TODO\n        return new ArrayList<>();\n    }\n\n    /** Take an elevator out of service; its unserved stops are re-dispatched. */\n    void outOfService(int elevatorId) {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"Dispatch for N tick-driven elevators. request_elevator is called from many\nthreads; tick() advances every elevator one floor-step; get_status() must be a\nconsistent snapshot. Duplicate (floor, direction) calls collapse to one stop.\n\"\"\"\nimport threading\nfrom dataclasses import dataclass\nfrom enum import Enum\nfrom typing import Callable, Optional\n\n\nclass Direction(Enum):\n    UP = 1\n    DOWN = -1\n\n\n@dataclass(frozen=True)\nclass ElevatorView:\n    \"\"\"Immutable view of one elevator, for strategies and status.\"\"\"\n    id: int\n    floor: int\n    direction: Optional[Direction]\n    stops: frozenset\n\n\n# strategy(floor, direction, views) -> elevator id\nAssignmentStrategy = Callable[[int, Direction, list], int]\n\n\nclass ElevatorSystem:\n    def __init__(self, elevator_count: int, floors: int, strategy: AssignmentStrategy):\n        # TODO\n        pass\n\n    def request_elevator(self, floor: int, direction: Direction) -> None:\n        # TODO\n        pass\n\n    def tick(self) -> None:\n        \"\"\"Advance every in-service elevator one step; serve stops on arrival.\"\"\"\n        # TODO\n\n    def get_status(self) -> list:\n        # TODO\n        return []\n\n    def out_of_service(self, elevator_id: int) -> None:\n        \"\"\"Take an elevator out of service; its unserved stops are re-dispatched.\"\"\"\n        # TODO\n"
+    }
+  },
+  {
+    "id": "async-task-executor",
+    "title": "Async Task Executor with Futures and Retry",
+    "description": "Build a mini ExecutorService: worker pool, hand-rolled Future with blocking get, retry with backoff that never parks a worker, and two shutdown modes.",
+    "category": "Concurrency",
+    "difficulty": "Hard",
+    "companies": [
+      "Google",
+      "Uber",
+      "Databricks",
+      "Rippling"
+    ],
+    "type": "lld",
+    "timeMinutes": 55,
+    "statement": "Build a task executor — without using your language's executor/future classes.\n\nCallers submit tasks and get back a handle they can block on for the result. Failed tasks retry with backoff. The pool shuts down gracefully or immediately.\n\nWe'll pin down semantics as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Producer-Consumer",
+      "Command",
+      "State",
+      "Monitor"
+    ],
+    "requirements": [
+      "submit(task) → Future immediately; a fixed pool of K workers executes tasks from a queue",
+      "future.get() blocks until the result (or terminal failure) is available; get(timeoutMs) gives up cleanly",
+      "A task that throws is retried up to R times with exponential backoff — and a waiting retry must NOT occupy a worker thread",
+      "future.cancel(): a queued task never runs; a running task is interrupted best-effort; get() then reports cancellation",
+      "shutdown() drains queued tasks then stops; shutdownNow() abandons the queue and interrupts running tasks — pending futures resolve as cancelled, never hang"
+    ],
+    "clarifications": [
+      {
+        "question": "Can I use ExecutorService / concurrent.futures internally?",
+        "answer": "No — threads, locks, conditions, and your own queue. Building the machinery is the exercise.",
+        "designImpact": "The Future's state machine and the worker loop are hand-rolled; this problem composes the blocking queue and the scheduler-delay idea."
+      },
+      {
+        "question": "During the backoff wait between retries, where does the task live?",
+        "answer": "Not on a worker. Workers must stay free for other tasks while a retry waits out its backoff.",
+        "designImpact": "Kills the sleep-in-worker design; requires a delay structure (heap + timer logic) that re-enqueues the task when its backoff expires."
+      },
+      {
+        "question": "What does get() return for a task that exhausted its retries?",
+        "answer": "It surfaces the last failure as an exception/error result — get() must never hang on a terminal task.",
+        "designImpact": "The Future needs terminal states {COMPLETED, FAILED, CANCELLED}, each of which releases all waiters permanently."
+      },
+      {
+        "question": "Must results be delivered in submission order?",
+        "answer": "No — tasks complete in any order; each future is independent.",
+        "designImpact": "No sequencing/ordering machinery; per-future monitors rather than any global completion structure."
+      }
+    ],
+    "concurrencyTypes": [
+      "coordination"
+    ],
+    "followUps": [
+      "Your future.get(timeoutMs) waits on a condition. A spurious wakeup happens at t=timeout/2. Show the remaining-time recomputation — what bug does re-waiting with the ORIGINAL timeout create?",
+      "cancel() races with a worker that just dequeued the task. Where exactly is the point of no return, and which primitive arbitrates it?",
+      "Add thenApply(fn) — a derived future. Which thread runs fn: the completer, the caller, or a pool worker? Defend against a slow fn.",
+      "shutdownNow() interrupts a task that swallows InterruptedException. What can you actually guarantee, and what do you report?",
+      "Convert to work-stealing: per-worker deques. What changes about submit, and when does stealing actually help?"
+    ],
+    "referenceNotes": "PIECES: (1) TaskQueue — the bounded blocking queue discipline again (lock + notEmpty, while-loop waits, closed-flag shutdown); (2) FutureImpl — a state machine {PENDING, RUNNING, COMPLETED, FAILED, CANCELLED} with its own monitor: set-once terminal transition (CAS or synchronized check) + notifyAll releases every waiter; get() waits WHILE state is non-terminal; timed get uses awaitNanos-style remaining-time recomputation (re-waiting with the original timeout after a spurious wakeup silently doubles the wait — follow-up 1); (3) K worker threads: loop { task = queue.take(); if future.tryTransition(PENDING→RUNNING) run it else skip (cancelled while queued); complete/fail the future }; (4) RETRY without parking a worker: on failure with attempts left, the future goes back to PENDING(attempt n+1) and the task enters a DELAY HEAP (nextAttemptAt = now + base·2^n) serviced by one timer thread that re-enqueues due tasks — the job-scheduler dispatcher in miniature. Sleeping the worker for the backoff is the anti-pattern the requirement explicitly forbids; the hidden test submits K+1 tasks where one retries with long backoff and asserts the other tasks still run.\n\nCANCEL ARBITRATION (follow-up 2): the point of no return is the atomic PENDING→RUNNING transition — cancel() does PENDING→CANCELLED via the same CAS/monitor; whichever transition wins decides. A cancelled-while-queued task is skipped at dequeue (cheap lazy removal); cancelling RUNNING sets a flag + interrupts the worker best-effort.\n\nSHUTDOWN: graceful = close queue to new submits, workers drain, then exit (poison pills or closed-flag). shutdownNow = close + drain the queue into a list, CANCEL each drained future (they must resolve — a future that never resolves hangs its waiter forever, the classic bug), interrupt workers. Both idempotent.\n\nINTERRUPT-SWALLOWING TASKS (follow-up 4): you can guarantee only delivery of the interrupt, not compliance — report the task as cancelled-but-possibly-still-running; this honesty is the senior answer.\n\nthenApply (follow-up 3): completer-runs-fn is simplest but a slow fn hijacks a worker/completer thread — real libraries let you choose an executor; naming the trade-off suffices.\n\nThe entire problem is coordination: per-future monitors, queue handoff, the delay heap, and terminal-state discipline (every path — success, exhausted retries, cancel, shutdownNow — must release waiters).",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Thread-per-submit with join() as get(); or a pool where retry sleeps inside the worker; or a Future whose get() polls a status field in a loop.",
+        "tradeoff": "Thread-per-task collapses under load and makes cancel/shutdown ad hoc; sleeping retries starve the pool (explicitly forbidden); polling get burns CPU and still races the terminal transition."
+      },
+      {
+        "level": "good",
+        "approach": "Blocking task queue + K workers + hand-rolled Future state machine (set-once terminal states, monitor per future, while-loop get with remaining-time timed waits), retry via a delay heap + timer thread, cancel via atomic state transitions, both shutdown modes resolving every pending future.",
+        "tradeoff": "One timer thread adds a moving part whose failure wedges retries (watchdog it); lazy cancellation leaves dead entries in the queue until dequeue — both accepted, stated costs."
+      },
+      {
+        "level": "great",
+        "approach": "All of 'good' plus: the PENDING→RUNNING CAS named as the cancel linearization point, interrupt-swallowing honesty on shutdownNow, thenApply with an explicit which-thread-runs-fn policy, and the work-stealing sketch with its actual win condition (many small uneven tasks).",
+        "tradeoff": "Derived futures create completion chains where an un-executored slow fn stalls upstream completers — the policy must be chosen, not defaulted; work-stealing's per-worker deques complicate shutdownNow draining considerably."
+      }
+    ],
+    "verificationTrace": "K=2 workers, retries R=2, backoff base 100ms.\n1. submit(t1 → returns 7). Worker: PENDING→RUNNING→COMPLETED(7), notifyAll. get() (called before completion) blocked in while-non-terminal, wakes → 7. get() again → 7 immediately (terminal state is sticky).\n2. Retry: t2 throws twice then succeeds. Fail #1 → future back to PENDING(attempt 1), into delay heap (due +100ms) — BOTH workers immediately free (hidden test proves this by running t3, t4 during the backoff). Timer re-enqueues t2 → fail #2 → heap (+200ms) → third run succeeds → get() → value. Attempts observable: exactly 3 executions.\n3. Exhaustion: t5 always throws → after attempt 3 (initial + 2 retries) → FAILED(lastError), get() raises/returns the error — never hangs.\n4. Cancel race: t6 queued, cancel() and worker-dequeue race → exactly one wins the PENDING transition: either t6 never runs (CANCELLED) or it runs to completion — never both (execution count ∈ {0,1}, get() consistent with the winner).\n5. shutdownNow with t7 queued and t8 running: t7's future resolves CANCELLED (its get() returns promptly — the hidden watchdog case), t8 interrupted best-effort; submit afterwards rejected.",
+    "starterCode": {
+      "java": "import java.util.*;\nimport java.util.concurrent.Callable;\n\n/** Hand-rolled future. Terminal states must release all waiters permanently. */\ninterface TaskFuture<V> {\n    /** Blocks until the task completes, fails terminally, or is cancelled. */\n    V get() throws InterruptedException, Exception;\n\n    /** @return null if not done within timeoutMs (task keeps running). */\n    V get(long timeoutMs) throws InterruptedException, Exception;\n\n    /** Queued: never runs. Running: best-effort interrupt. @return true if this call cancelled it. */\n    boolean cancel();\n\n    boolean isDone();\n}\n\n/**\n * Mini executor: K workers, retry with exponential backoff (a waiting retry\n * must NOT occupy a worker), graceful and immediate shutdown. No\n * java.util.concurrent executors/futures — build from threads + monitors.\n */\nclass TaskExecutor {\n\n    TaskExecutor(int workers, int maxRetries, long backoffBaseMs) {\n        // TODO\n    }\n\n    <V> TaskFuture<V> submit(Callable<V> task) {\n        // TODO\n        return null;\n    }\n\n    /** Drain queued tasks, then stop workers. */\n    void shutdown() {\n        // TODO\n    }\n\n    /** Abandon queued tasks (their futures resolve cancelled), interrupt running ones. */\n    void shutdownNow() {\n        // TODO\n    }\n}\n",
+      "python": "\"\"\"Mini executor: K workers, retry with exponential backoff (a waiting retry\nmust NOT occupy a worker), graceful and immediate shutdown. No\nconcurrent.futures — build from threads + monitors.\n\"\"\"\nimport threading\nfrom typing import Callable, Optional\n\n\nclass TaskFuture:\n    \"\"\"Hand-rolled future. Terminal states must release all waiters permanently.\"\"\"\n\n    def get(self, timeout_ms: Optional[int] = None):\n        \"\"\"Block until completed/failed/cancelled; return None on timeout.\"\"\"\n        # TODO\n        return None\n\n    def cancel(self) -> bool:\n        \"\"\"Queued: never runs. Running: best-effort. True if this call cancelled it.\"\"\"\n        # TODO\n        return False\n\n    def is_done(self) -> bool:\n        # TODO\n        return False\n\n\nclass TaskExecutor:\n    def __init__(self, workers: int, max_retries: int, backoff_base_ms: int):\n        # TODO\n        pass\n\n    def submit(self, task: Callable) -> TaskFuture:\n        # TODO\n        return TaskFuture()\n\n    def shutdown(self) -> None:\n        \"\"\"Drain queued tasks, then stop workers.\"\"\"\n        # TODO\n\n    def shutdown_now(self) -> None:\n        \"\"\"Abandon queued tasks (futures resolve cancelled), interrupt running ones.\"\"\"\n        # TODO\n"
+    }
+  },
+  {
     "id": "leadership-conflict",
     "title": "Handling Team Conflict",
     "description": "Describe a time you navigated a significant disagreement within your team.",
