@@ -19,6 +19,9 @@ interface InterviewShellProps {
   session: InterviewSession;
   problem: Problem;
   initialMessages: Pick<InterviewMessage, "role" | "content" | "message_type">[];
+  // Whether a hidden test harness exists for this problem (computed server-side
+  // so harness sources never reach the client bundle).
+  hasJudge?: boolean;
 }
 
 const MIN_CANVAS_PCT = 30;
@@ -29,6 +32,7 @@ export function InterviewShell({
   session,
   problem,
   initialMessages,
+  hasJudge = false,
 }: InterviewShellProps) {
   const [currentPhase, setCurrentPhase] = useState(0);
   const [diagramFeedbackLoading, setDiagramFeedbackLoading] = useState(false);
@@ -195,6 +199,7 @@ export function InterviewShell({
                   sessionId={session.id}
                   initialCodeState={session.code_state}
                   starterCode={problem.starterCode}
+                  hasJudge={hasJudge}
                 />
               )}
             </div>

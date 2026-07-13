@@ -1,9 +1,30 @@
 "use client";
 
 import { useRef, useEffect, useState, useCallback } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader2, Play, FlaskConical, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CodeState, Language } from "@/lib/types";
+
+const RUNNABLE_LANGUAGES = ["java", "python"];
+
+interface RunCase {
+  name: string;
+  status: "pass" | "fail";
+  message: string;
+  isStress: boolean;
+}
+
+interface RunResponse {
+  mode: "smoke" | "judge";
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  compileError: string | null;
+  durationMs: number;
+  report: { cases: RunCase[]; passed: number; failed: number; total: number; harnessCrashed: boolean } | null;
+  error?: string;
+}
 
 const LANGUAGES = [
   { id: "java", label: "Java" },
@@ -27,9 +48,16 @@ interface CodeEditorPanelProps {
   // Per-problem interface skeletons (Problem.starterCode). Falls back to the
   // generic one-line starter for languages the problem doesn't provide.
   starterCode?: Partial<Record<Language, string>>;
+  // Whether this problem has a hidden test harness (enables "Run Tests").
+  hasJudge?: boolean;
 }
 
-export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: CodeEditorPanelProps) {
+export function CodeEditorPanel({
+  sessionId,
+  initialCodeState,
+  starterCode,
+  hasJudge = false,
+}: CodeEditorPanelProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const viewRef = useRef<any>(null);
@@ -42,6 +70,9 @@ export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: Co
   const [language, setLanguage] = useState(initialCodeState?.language ?? "java");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error">("saved");
   const [ready, setReady] = useState(false);
+  const [running, setRunning] = useState<false | "smoke" | "judge">(false);
+  const [runResult, setRunResult] = useState<RunResponse | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
 
   // Keep the latest language readable from the editor's update listener without
   // re-creating the editor.
@@ -88,6 +119,46 @@ export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: Co
     [sessionId]
   );
 
+  const runningRef = useRef<false | "smoke" | "judge">(false);
+  const run = useCallback(
+    async (mode: "smoke" | "judge") => {
+      const view = viewRef.current;
+      if (!view || runningRef.current) return;
+      const lang = languageRef.current;
+      if (!RUNNABLE_LANGUAGES.includes(lang)) {
+        setRunError("Execution supports Java and Python — switch language to run.");
+        return;
+      }
+      runningRef.current = mode;
+      setRunning(mode);
+      setRunError(null);
+      try {
+        const res = await fetch("/api/interview/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, code: view.state.doc.toString(), language: lang, mode }),
+        });
+        const body = (await res.json().catch(() => null)) as RunResponse | null;
+        if (!res.ok || !body) {
+          setRunError(body?.error ?? `Run failed (${res.status})`);
+          return;
+        }
+        setRunResult(body);
+      } catch {
+        setRunError("Run failed — network error.");
+      } finally {
+        runningRef.current = false;
+        setRunning(false);
+      }
+    },
+    [sessionId]
+  );
+  // Latest run() reachable from the editor's keydown extension without re-mounting.
+  const runRef = useRef(run);
+  runRef.current = run;
+  const hasJudgeRef = useRef(hasJudge);
+  hasJudgeRef.current = hasJudge;
+
   const langExtension = useCallback((lang: string) => {
     const make = langFactoriesRef.current[lang] ?? langFactoriesRef.current.typescript;
     return make();
@@ -132,6 +203,16 @@ export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: Co
         compartment.of(langExtension(languageRef.current)),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) save(u.state.doc.toString(), languageRef.current);
+        }),
+        // Cmd/Ctrl+Enter: run tests when a harness exists, otherwise smoke-run.
+        EditorView.domEventHandlers({
+          keydown: (e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              runRef.current(hasJudgeRef.current ? "judge" : "smoke");
+              return true;
+            }
+            return false;
+          },
         }),
         EditorView.theme({
           "&": { height: "100%", fontSize: "13px" },
@@ -192,15 +273,105 @@ export function CodeEditorPanel({ sessionId, initialCodeState, starterCode }: Co
         )}
       </div>
 
+      {(runResult || runError) && (
+        <div className="shrink-0 border-t border-border bg-background max-h-[40%] overflow-y-auto">
+          <div className="flex items-center justify-between px-3 py-1.5 sticky top-0 bg-background border-b border-border/50">
+            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+              {runError
+                ? "run error"
+                : runResult?.report
+                  ? `tests · ${runResult.report.passed}/${runResult.report.total} passed · ${Math.round((runResult?.durationMs ?? 0) / 1000)}s`
+                  : `output · exit ${runResult?.exitCode ?? "?"} · ${Math.round((runResult?.durationMs ?? 0) / 1000)}s`}
+            </span>
+            <button
+              onClick={() => {
+                setRunResult(null);
+                setRunError(null);
+              }}
+              className="text-muted-foreground/60 hover:text-foreground transition-colors"
+              aria-label="Close results"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="px-3 py-2 space-y-2">
+            {runError && <p className="text-xs text-red-400">{runError}</p>}
+            {runResult?.timedOut && (
+              <p className="text-xs text-amber-400">
+                Timed out — likely a deadlock or an infinite loop.
+              </p>
+            )}
+            {runResult?.compileError && (
+              <pre className="text-[11px] text-red-400 whitespace-pre-wrap font-mono">
+                {runResult.compileError}
+              </pre>
+            )}
+            {runResult?.report &&
+              (runResult.report.harnessCrashed ? (
+                <p className="text-xs text-amber-400">
+                  No test results produced — the program crashed before reporting.
+                </p>
+              ) : (
+                <ul className="space-y-0.5">
+                  {runResult.report.cases.map((c) => (
+                    <li key={c.name} className="text-[11px] font-mono flex gap-1.5 items-baseline">
+                      <span className={c.status === "pass" ? "text-emerald-400" : c.isStress ? "text-amber-400" : "text-red-400"}>
+                        {c.status === "pass" ? "✓" : "✗"}
+                      </span>
+                      <span className="text-foreground/90">{c.name}</span>
+                      {c.status === "fail" && (
+                        <span className="text-muted-foreground">
+                          — {c.message}
+                          {c.isStress ? " (stress: probabilistic)" : ""}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ))}
+            {runResult && !runResult.compileError && runResult.mode === "smoke" && (
+              <pre className="text-[11px] text-foreground/80 whitespace-pre-wrap font-mono">
+                {runResult.stdout || "(no output)"}
+              </pre>
+            )}
+            {runResult && !runResult.compileError && runResult.stderr && (
+              <pre className="text-[11px] text-red-400/80 whitespace-pre-wrap font-mono">{runResult.stderr}</pre>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="shrink-0 border-t border-border px-3 py-2 flex items-center justify-between bg-background">
-        <span
-          className={cn(
-            "font-mono text-[10px]",
-            saveStatus === "error" ? "text-red-400" : "text-muted-foreground/50"
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => run("smoke")}
+            disabled={!!running || !ready}
+            className="flex items-center gap-1 text-xs px-2 py-1 rounded border border-border text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors disabled:opacity-50"
+            title="Run your code as-is (needs its own main/entry point)"
+          >
+            {running === "smoke" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+            Run
+          </button>
+          {hasJudge && (
+            <button
+              onClick={() => run("judge")}
+              disabled={!!running || !ready}
+              className="flex items-center gap-1 text-xs px-2 py-1 rounded border border-primary/40 text-primary hover:border-primary transition-colors disabled:opacity-50"
+              title="Run against this problem's hidden test suite (⌘↵)"
+            >
+              {running === "judge" ? <Loader2 className="w-3 h-3 animate-spin" /> : <FlaskConical className="w-3 h-3" />}
+              Run Tests
+            </button>
           )}
-        >
-          {saveStatus === "saved" ? "code saved" : saveStatus === "saving" ? "saving…" : "save failed"}
-        </span>
+          <span
+            className={cn(
+              "font-mono text-[10px]",
+              saveStatus === "error" ? "text-red-400" : "text-muted-foreground/50"
+            )}
+          >
+            {saveStatus === "saved" ? "code saved" : saveStatus === "saving" ? "saving…" : "save failed"}
+          </span>
+        </div>
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <span className="font-mono text-[10px] uppercase tracking-wider">lang</span>
           <select

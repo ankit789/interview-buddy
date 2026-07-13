@@ -923,6 +923,90 @@
     }
   },
   {
+    "id": "bounded-blocking-queue",
+    "title": "Bounded Blocking Queue",
+    "description": "Implement a thread-safe bounded queue where put blocks when full and take blocks when empty — the canonical concurrency warm-up.",
+    "category": "Concurrency",
+    "difficulty": "Medium",
+    "companies": [
+      "Uber",
+      "LinkedIn",
+      "Databricks",
+      "Rubrik",
+      "Atlassian"
+    ],
+    "type": "lld",
+    "timeMinutes": 40,
+    "statement": "Implement a bounded blocking queue.\n\nMultiple producer threads add items and multiple consumer threads remove them. The queue has a fixed capacity.\n\nWe'll pin down the exact behavior as we go — and your code will be run against hidden multithreaded tests.",
+    "patterns": [
+      "Producer-Consumer",
+      "Monitor"
+    ],
+    "requirements": [
+      "put(item) inserts an item; if the queue is full, the calling thread blocks until space frees up",
+      "take() removes and returns the oldest item (FIFO); if the queue is empty, the calling thread blocks until an item arrives",
+      "Correct under many concurrent producers and consumers: no lost items, no duplicates, capacity never exceeded",
+      "Blocked threads must wait efficiently (no busy-spinning / polling loops)",
+      "size() reports the current number of items"
+    ],
+    "clarifications": [
+      {
+        "question": "Should blocking be indefinite, or do put/take need timeouts?",
+        "answer": "Indefinite blocking is fine for the core. A timeout variant may come up as a follow-up.",
+        "designImpact": "Plain condition-variable waits suffice; no deadline bookkeeping in the core loop."
+      },
+      {
+        "question": "Can I use the standard library's blocking queue (e.g. java.util.concurrent.ArrayBlockingQueue, Python queue.Queue)?",
+        "answer": "No — that's the exercise. Build it from primitives: locks, condition variables, or semaphores. Plain collections (ArrayDeque, list) as the underlying buffer are fine.",
+        "designImpact": "The design decision under test is the wait/notify discipline, not buffer bookkeeping."
+      },
+      {
+        "question": "Does FIFO ordering have to hold strictly even with multiple consumers?",
+        "answer": "Items must leave the buffer in insertion order. Which consumer thread gets which item is unspecified.",
+        "designImpact": "A queue buffer (not a set/stack) plus handoff under the lock; no per-consumer fairness machinery needed."
+      },
+      {
+        "question": "What should happen if a waiting thread is interrupted?",
+        "answer": "Propagate the interruption (Java: throw InterruptedException; Python: letting the exception surface is fine).",
+        "designImpact": "Waits go inside try/propagate rather than swallowing interrupts — swallowed interrupts make shutdown impossible."
+      }
+    ],
+    "concurrencyTypes": [
+      "correctness",
+      "coordination"
+    ],
+    "followUps": [
+      "Why must the wait be in a while loop rather than an if? Give the exact interleaving that breaks with if.",
+      "You used notifyAll / notify_all. What does notify() cost you here — construct the lost-wakeup scenario with 2 producers and 2 consumers.",
+      "Split the single lock into two locks (putLock/takeLock, like LinkedBlockingQueue). What does the count variable become, and why?",
+      "Add offer(item, timeoutMs) and poll(timeoutMs). What subtle bug appears if you re-wait after a spurious wakeup without recomputing the remaining time?",
+      "Producers should be able to signal 'no more items' so consumers drain and exit. Design the close() semantics."
+    ],
+    "referenceNotes": "ENTITIES: this is a single-class problem — BoundedBlockingQueue with an internal buffer (ArrayDeque / collections.deque or a ring buffer), a lock, and two wait conditions (notFull for producers, notEmpty for consumers). The design content is the synchronization discipline, not object modeling.\n\nCRUX — the monitor pattern done right: every access to the buffer happens under ONE lock; put waits WHILE full, take waits WHILE empty; each successful put signals notEmpty and each successful take signals notFull. The three classic bugs the hidden tests catch: (1) no synchronization at all → lost/duplicated items under the stress test; (2) 'if' instead of 'while' around the wait → spurious wakeups and multi-consumer races pop an empty buffer; (3) signalling the wrong condition or forgetting to signal → deadlock, caught by the 10s watchdog.\n\nWHY WHILE NOT IF: thread A (consumer) is woken by a put, but consumer B sneaks in, acquires the lock first and drains the item; A resumes from wait() with an empty buffer — an 'if' proceeds and pops nothing/underflows, a 'while' re-checks and goes back to sleep. This exact interleaving is the most common interview follow-up and the referencing answer should name it precisely (wakeup is a hint, not a guarantee — condition must be re-verified under the lock).\n\nnotify() vs notifyAll(): with a single condition object and mixed waiters (producers AND consumers waiting on the same monitor), notify() can wake a producer when a consumer was needed → lost wakeup → deadlock. Correct options: notifyAll() (simple, thundering-herd cost), or two separate Condition objects (Java ReentrantLock.newCondition, Python threading.Condition sharing one Lock) so signals are targeted — the 'great' answer names this trade-off.\n\nSEMAPHORE ALTERNATIVE: two semaphores (emptySlots=capacity, filledSlots=0) plus a mutex around the buffer is fully correct and elegant; candidates who propose it should explain why the buffer still needs its own mutex (semaphores meter capacity, they don't serialize the deque).\n\nTWO-LOCK FOLLOW-UP (LinkedBlockingQueue design): separate putLock and takeLock allow one producer and one consumer to proceed simultaneously; the size counter must become an AtomicInteger because it is now written under two different locks. Signalling gets subtle (cascading notifies). This is the depth rung for senior/staff.\n\nTIMEOUT FOLLOW-UP: awaitNanos returns remaining time; re-waiting after spurious wakeup with the ORIGINAL timeout doubles the wait — must re-wait with the remaining time only.\n\nCLOSE() FOLLOW-UP: a closed flag checked in the wait loops; on close, notifyAll both conditions; take on a drained closed queue returns a sentinel/raises; put on a closed queue rejects.\n\nJUDGE CAVEAT (Python only): CPython's GIL masks data races (unsynchronized deque ops pass) and sleep-polling passes the behavioral blocking tests, so a 6/6 Python judge result does NOT prove correct synchronization — weigh the candidate's verbal wait/notify reasoning and their code's use of Condition/Semaphore primitives. Java judge results have no such caveat.",
+    "solutionLadder": [
+      {
+        "level": "bad",
+        "approach": "Unsynchronized buffer, or busy-wait polling (while(full) sleep(10)), or synchronized methods with an 'if' guard around wait().",
+        "tradeoff": "Races lose/duplicate items under contention; polling burns CPU and adds latency; the 'if' guard breaks with multiple consumers or spurious wakeups — all three are caught by the hidden stress tests."
+      },
+      {
+        "level": "good",
+        "approach": "Single monitor: one lock, wait in a while loop on full/empty, notifyAll after every state change. (Or the two-semaphore + mutex formulation.)",
+        "tradeoff": "Correct and simple; notifyAll wakes every waiter on every operation (thundering herd) and producers/consumers contend on one lock — fine until throughput matters."
+      },
+      {
+        "level": "great",
+        "approach": "One ReentrantLock with two Conditions (notFull/notEmpty) for targeted signalling; can articulate the two-lock LinkedBlockingQueue design with an atomic count as the scaling step and why interruption must propagate.",
+        "tradeoff": "Targeted signalling adds a second condition object to reason about; the two-lock design buys producer/consumer parallelism at the cost of much subtler invariants (atomic count, cascading signals)."
+      }
+    ],
+    "verificationTrace": "Capacity 2, producer P, consumers C1 and C2.\n1. P: put(1), put(2) → buffer [1,2], size 2. P: put(3) → full, P waits on notFull.\n2. C1: take() → acquires lock, buffer not empty, removes 1, signals notFull, returns 1. P wakes, re-checks (while!): not full now, inserts 3 → buffer [2,3].\n3. Race case (why 'while' matters): buffer empty, C1 and C2 both call take() and wait. P puts one item and signals. C1 wakes but C2's wake also races in (notifyAll): whichever acquires the lock first pops the item; the second consumer re-checks the WHILE condition, sees empty, and waits again. With an 'if', the second consumer would proceed to pop an empty deque → crash/underflow.\n4. Stress: 4 producers × 5000 items, 4 consumers — every item consumed exactly once (no lost updates from racing size/buffer mutations), size() never observed above capacity, completes well inside 10s (no deadlock).\n5. Interrupt: consumer blocked in take() is interrupted → InterruptedException propagates, lock released, queue state intact.",
+    "starterCode": {
+      "java": "import java.util.*;\n\n/**\n * Thread-safe bounded FIFO queue. put() blocks while full; take() blocks while empty.\n * Do NOT use java.util.concurrent queues — build from locks/conditions/semaphores.\n * Keep this class package-private (no `public`) — the hidden test harness compiles\n * alongside it.\n */\nclass BoundedBlockingQueue<T> {\n\n    BoundedBlockingQueue(int capacity) {\n        // TODO\n    }\n\n    /** Inserts item, blocking while the queue is full. */\n    void put(T item) throws InterruptedException {\n        // TODO\n    }\n\n    /** Removes and returns the oldest item, blocking while the queue is empty. */\n    T take() throws InterruptedException {\n        // TODO\n        return null;\n    }\n\n    int size() {\n        // TODO\n        return 0;\n    }\n}\n",
+      "python": "\"\"\"Thread-safe bounded FIFO queue. put() blocks while full; take() blocks while empty.\n\nDo NOT use queue.Queue — build from threading primitives (Lock/Condition/Semaphore).\nThe hidden test harness instantiates BoundedBlockingQueue directly.\n\"\"\"\nfrom collections import deque\nimport threading\n\n\nclass BoundedBlockingQueue:\n    def __init__(self, capacity: int):\n        # TODO\n        pass\n\n    def put(self, item) -> None:\n        \"\"\"Insert item, blocking while the queue is full.\"\"\"\n        # TODO\n\n    def take(self):\n        \"\"\"Remove and return the oldest item, blocking while the queue is empty.\"\"\"\n        # TODO\n\n    def size(self) -> int:\n        # TODO\n        return 0\n"
+    }
+  },
+  {
     "id": "leadership-conflict",
     "title": "Handling Team Conflict",
     "description": "Describe a time you navigated a significant disagreement within your team.",

@@ -64,6 +64,31 @@ export async function POST(req: Request) {
     transcript += `\n\n[CANDIDATE'S CODE — ${codeArtifact.language}]\n\`\`\`${codeArtifact.language}\n${codeArtifact.code}\n\`\`\``;
   }
 
+  // Latest hidden-test run, if the problem has a judge harness. Hard evidence of
+  // whether the code actually works — weighed above verbal claims. Best-effort:
+  // the table may not exist yet or the session may have no runs.
+  const { data: lastRun } = await supabase
+    .from("code_runs")
+    .select("mode, language, passed, failed, total, cases, compile_error, timed_out")
+    .eq("session_id", sessionId)
+    .eq("mode", "judge")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (lastRun) {
+    const cases = (lastRun.cases ?? []) as { name: string; status: string; message?: string }[];
+    const failedNames = cases
+      .filter((c) => c.status === "fail")
+      .map((c) => `${c.name}${c.message ? ` (${c.message})` : ""}`);
+    transcript += `\n\n[TEST RESULTS — hidden ${lastRun.language} test suite, candidate's final judged run]\n${
+      lastRun.compile_error
+        ? "Code did NOT compile on the final judged run."
+        : lastRun.timed_out
+          ? "Run timed out — likely deadlock or infinite loop."
+          : `${lastRun.passed}/${lastRun.total} tests passed.${failedNames.length ? ` Failed: ${failedNames.join("; ")}` : ""}`
+    }\nScoring rule: failing correctness tests caps "Class Design" at 1 unless the design discussion was exceptional; a failed stress test (name starts with "stress") indicates a concurrency bug — cap the concurrency-related dimension at 1 and name it in "missed".`;
+  }
+
   // Compute behavioral interaction signals from the session
   const signals = computeSignals(session.interview_type, msgs);
 

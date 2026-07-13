@@ -163,3 +163,39 @@ $$;
 create trigger trg_user_settings_updated_at
   before update on public.user_settings
   for each row execute function public.set_updated_at();
+
+-- ──────────────────────────────────────────
+-- 6. code_runs — judge/smoke execution history
+-- ──────────────────────────────────────────
+create table if not exists public.code_runs (
+  id uuid primary key default gen_random_uuid(),
+  session_id uuid not null references public.interview_sessions(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  mode text not null check (mode in ('smoke', 'judge')),
+  language text not null check (language in ('java', 'python', 'typescript', 'cpp')),
+  exit_code int,
+  timed_out boolean not null default false,
+  compile_error text,
+  passed int,
+  failed int,
+  total int,
+  cases jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_code_runs_session on public.code_runs(session_id, created_at desc);
+
+alter table public.code_runs enable row level security;
+
+create policy "code_runs_select_own" on public.code_runs
+  for select using (user_id = auth.uid());
+
+create policy "code_runs_insert_own" on public.code_runs
+  for insert with check (
+    user_id = auth.uid()
+    and exists (
+      select 1 from public.interview_sessions s
+      where s.id = session_id
+        and s.user_id = auth.uid()
+    )
+  );
