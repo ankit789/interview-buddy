@@ -1,6 +1,7 @@
 import { redirect, notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import { getProblemById } from "@/lib/problems";
+import { getProblemById, toSessionProblem } from "@/lib/problems";
+import { judgeProvider } from "@/lib/judge";
 import { problemHasHarness } from "@/lib/judge-tests";
 import { InterviewShell } from "@/components/interview/InterviewShell";
 import type { InterviewSession, InterviewMessage } from "@/lib/types";
@@ -43,7 +44,8 @@ export default async function InterviewPage({ params }: Props) {
   return (
     <InterviewShell
       session={session as InterviewSession}
-      problem={problem}
+      problem={toSessionProblem(problem)}
+      canRun={judgeProvider() !== null}
       hasJudge={problemHasHarness(problem.id)}
       initialMessages={
         (messages ?? []) as Pick<

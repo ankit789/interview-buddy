@@ -1,10 +1,35 @@
-import type { Problem, InterviewType, Difficulty } from "./types";
+import type {
+  Problem,
+  ProblemSummary,
+  SessionProblem,
+  InterviewType,
+  Difficulty,
+} from "./types";
 import problemsData from "./problems.json";
 
 const problems = problemsData as Problem[];
 
 export function getAllProblems(): Problem[] {
   return problems;
+}
+
+// Allowlist projections: anything handed to a client component must go through
+// one of these, so newly added Problem fields stay server-side by default.
+export function toProblemSummary(p: Problem): ProblemSummary {
+  return {
+    id: p.id,
+    title: p.title,
+    description: p.description,
+    category: p.category,
+    difficulty: p.difficulty,
+    companies: p.companies,
+    type: p.type,
+    timeMinutes: p.timeMinutes,
+  };
+}
+
+export function toSessionProblem(p: Problem): SessionProblem {
+  return { ...toProblemSummary(p), starterCode: p.starterCode };
 }
 
 export function getProblemsByType(type: InterviewType): Problem[] {

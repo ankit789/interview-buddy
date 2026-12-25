@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import { getProblemById } from "@/lib/problems";
+import { getProblemById, toProblemSummary } from "@/lib/problems";
 import { StartInterviewForm } from "./StartInterviewForm";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import Link from "next/link";
@@ -49,7 +49,7 @@ export default async function NewInterviewPage({ searchParams }: Props) {
             </p>
           </div>
 
-          <StartInterviewForm problem={problem} />
+          <StartInterviewForm problem={toProblemSummary(problem)} />
         </div>
       </main>
     </div>

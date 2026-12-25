@@ -11,14 +11,16 @@ import { Mic, Keyboard } from "lucide-react";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { getPhases } from "@/lib/prompts";
 import { getScenario } from "@/lib/scenarios";
-import type { InterviewSession, InterviewMessage, Problem } from "@/lib/types";
+import type { InterviewSession, InterviewMessage, SessionProblem } from "@/lib/types";
 import type { ExcalidrawElement } from "@/lib/excalidraw-types";
 import Link from "next/link";
 
 interface InterviewShellProps {
   session: InterviewSession;
-  problem: Problem;
+  problem: SessionProblem;
   initialMessages: Pick<InterviewMessage, "role" | "content" | "message_type">[];
+  // Whether this deployment has a code-execution backend configured.
+  canRun?: boolean;
   // Whether a hidden test harness exists for this problem (computed server-side
   // so harness sources never reach the client bundle).
   hasJudge?: boolean;
@@ -32,6 +34,7 @@ export function InterviewShell({
   session,
   problem,
   initialMessages,
+  canRun = false,
   hasJudge = false,
 }: InterviewShellProps) {
   const [currentPhase, setCurrentPhase] = useState(0);
@@ -199,6 +202,7 @@ export function InterviewShell({
                   sessionId={session.id}
                   initialCodeState={session.code_state}
                   starterCode={problem.starterCode}
+                  canRun={canRun}
                   hasJudge={hasJudge}
                 />
               )}

@@ -1,14 +1,14 @@
 import Link from "next/link";
 import { Navbar } from "@/components/layout/Navbar";
 import { ProblemGrid } from "@/components/problems/ProblemGrid";
-import { getAllProblems, getAllCompanies } from "@/lib/problems";
+import { getAllProblems, getAllCompanies, toProblemSummary } from "@/lib/problems";
 import { Kicker } from "@/components/ui/surface";
 import { Reveal } from "@/components/ui/reveal";
 import { DIFFICULTY_TEXT } from "@/lib/ui-tokens";
-import type { Problem } from "@/lib/types";
+import type { ProblemSummary } from "@/lib/types";
 
 export default function HomePage() {
-  const problems = getAllProblems();
+  const problems = getAllProblems().map(toProblemSummary);
   const companies = getAllCompanies();
 
   const featuredIds = [
@@ -21,7 +21,7 @@ export default function HomePage() {
   ];
   const featured = featuredIds
     .map((id) => problems.find((p) => p.id === id))
-    .filter((p): p is Problem => !!p);
+    .filter((p): p is ProblemSummary => !!p);
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -63,7 +63,7 @@ export default function HomePage() {
   );
 }
 
-function FeaturedChip({ problem }: { problem: Problem }) {
+function FeaturedChip({ problem }: { problem: ProblemSummary }) {
   return (
     <Link
       href={`/interview/new?problem=${problem.id}`}

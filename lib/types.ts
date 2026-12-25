@@ -66,6 +66,28 @@ export interface Problem {
   verificationTrace?: string;
 }
 
+// Fields that must never be serialized to the browser: the interviewer's hidden
+// answers and the evaluator's reference material. `never` makes passing a full
+// Problem to a client component a compile error (a plain Pick would allow it).
+type ServerOnlyProblemField =
+  | "patterns"
+  | "referenceNotes"
+  | "followUps"
+  | "requirements"
+  | "clarifications"
+  | "concurrencyTypes"
+  | "solutionLadder"
+  | "verificationTrace";
+
+// Client-safe view for catalog and start screens.
+export type ProblemSummary = Pick<
+  Problem,
+  "id" | "title" | "description" | "category" | "difficulty" | "companies" | "type" | "timeMinutes"
+> & { [K in ServerOnlyProblemField]?: never };
+
+// Client-safe view for the live interview: adds the editor skeletons.
+export type SessionProblem = ProblemSummary & Pick<Problem, "starterCode">;
+
 export interface InterviewSession {
   id: string;
   user_id: string;

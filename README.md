@@ -109,6 +109,14 @@ SETTINGS_ENC_KEY=your-32-byte-base64-key
 
 # Optional: server-side TTS
 GOOGLE_TTS_API_KEY=your-google-tts-key
+
+# Optional: code execution for LLD sessions, via a Piston instance you host.
+# Without it, Run is hidden in production; `npm run dev` runs code locally, unsandboxed.
+PISTON_URL=https://your-piston-host
+
+# Optional: shared rate limiting across server instances (Upstash Redis REST)
+UPSTASH_REDIS_REST_URL=your-upstash-url
+UPSTASH_REDIS_REST_TOKEN=your-upstash-token
 ```
 
 Apply the database schema (Supabase SQL Editor → paste `supabase/schema.sql`), then:

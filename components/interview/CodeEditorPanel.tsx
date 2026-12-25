@@ -48,6 +48,8 @@ interface CodeEditorPanelProps {
   // Per-problem interface skeletons (Problem.starterCode). Falls back to the
   // generic one-line starter for languages the problem doesn't provide.
   starterCode?: Partial<Record<Language, string>>;
+  // Whether code execution is available at all (hides Run controls when not).
+  canRun?: boolean;
   // Whether this problem has a hidden test harness (enables "Run Tests").
   hasJudge?: boolean;
 }
@@ -56,6 +58,7 @@ export function CodeEditorPanel({
   sessionId,
   initialCodeState,
   starterCode,
+  canRun = false,
   hasJudge = false,
 }: CodeEditorPanelProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -123,7 +126,7 @@ export function CodeEditorPanel({
   const run = useCallback(
     async (mode: "smoke" | "judge") => {
       const view = viewRef.current;
-      if (!view || runningRef.current) return;
+      if (!canRun || !view || runningRef.current) return;
       const lang = languageRef.current;
       if (!RUNNABLE_LANGUAGES.includes(lang)) {
         setRunError("Execution supports Java and Python — switch language to run.");
@@ -151,7 +154,7 @@ export function CodeEditorPanel({
         setRunning(false);
       }
     },
-    [sessionId]
+    [sessionId, canRun]
   );
   // Latest run() reachable from the editor's keydown extension without re-mounting.
   const runRef = useRef(run);
@@ -343,16 +346,18 @@ export function CodeEditorPanel({
 
       <div className="shrink-0 border-t border-border px-3 py-2 flex items-center justify-between bg-background">
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => run("smoke")}
-            disabled={!!running || !ready}
-            className="flex items-center gap-1 text-xs px-2 py-1 rounded border border-border text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors disabled:opacity-50"
-            title="Run your code as-is (needs its own main/entry point)"
-          >
-            {running === "smoke" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
-            Run
-          </button>
-          {hasJudge && (
+          {canRun && (
+            <button
+              onClick={() => run("smoke")}
+              disabled={!!running || !ready}
+              className="flex items-center gap-1 text-xs px-2 py-1 rounded border border-border text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors disabled:opacity-50"
+              title="Run your code as-is (needs its own main/entry point)"
+            >
+              {running === "smoke" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+              Run
+            </button>
+          )}
+          {canRun && hasJudge && (
             <button
               onClick={() => run("judge")}
               disabled={!!running || !ready}

@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import type { Problem } from "@/lib/types";
+import type { ProblemSummary } from "@/lib/types";
 import { Clock, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { DIFFICULTY_PILL, TYPE_LABEL } from "@/lib/ui-tokens";
 
 interface ProblemCardProps {
-  problem: Problem;
+  problem: ProblemSummary;
   featured?: boolean;
 }
 

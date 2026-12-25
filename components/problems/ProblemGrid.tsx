@@ -3,12 +3,12 @@
 import { useState, useMemo } from "react";
 import { ProblemCard } from "./ProblemCard";
 import { Badge } from "@/components/ui/badge";
-import type { Problem, InterviewType, Difficulty } from "@/lib/types";
+import type { ProblemSummary, InterviewType, Difficulty } from "@/lib/types";
 import { Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface ProblemGridProps {
-  problems: Problem[];
+  problems: ProblemSummary[];
   companies: string[];
 }
 

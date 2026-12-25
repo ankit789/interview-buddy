@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { createSession } from "./actions";
-import type { Problem, InterviewType, InterviewLevel } from "@/lib/types";
+import type { ProblemSummary, InterviewType, InterviewLevel } from "@/lib/types";
 import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +36,7 @@ const LEVELS: { id: InterviewLevel; label: string; description: string }[] = [
 ];
 
 interface Props {
-  problem: Problem;
+  problem: ProblemSummary;
 }
 
 export function StartInterviewForm({ problem }: Props) {
