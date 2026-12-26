@@ -18,6 +18,8 @@ interface ProviderConfig {
   id: ProviderId;
   baseURL: string;
   model: string;
+  // Set for reasoning models, whose thinking counts against max_tokens.
+  reasoningEffort?: "low" | "medium" | "high";
 }
 
 // Preferred fallback order: most generous free budget first.
@@ -27,7 +29,12 @@ interface ProviderConfig {
 const PROVIDERS: ProviderConfig[] = [
   { id: "mistral", baseURL: "https://api.mistral.ai/v1", model: "mistral-small-latest" },
   { id: "cerebras", baseURL: "https://api.cerebras.ai/v1", model: "gpt-oss-120b" },
-  { id: "groq", baseURL: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+  {
+    id: "groq",
+    baseURL: "https://api.groq.com/openai/v1",
+    model: "openai/gpt-oss-120b",
+    reasoningEffort: "low",
+  },
   {
     id: "gemini",
     baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -99,6 +106,7 @@ export async function complete(
         messages,
         max_tokens: opts.maxTokens ?? 512,
         temperature: opts.temperature ?? 0.7,
+        ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
         ...(opts.json ? { response_format: { type: "json_object" } } : {}),
       });
       return { text: res.choices[0]?.message?.content ?? "", provider: config.id };
@@ -136,6 +144,7 @@ export async function streamChat(
         stream: true,
         max_tokens: opts.maxTokens ?? 512,
         temperature: opts.temperature ?? 0.7,
+        ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
       });
       return { stream, provider: config.id };
     } catch (err) {
